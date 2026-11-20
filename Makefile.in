@@ -1,0 +1,67 @@
+# Makefile.in -- template processed by ./configure
+# Edit this file (not Makefile) to change build rules; edit configure
+# options to change compiler/flags.
+
+FC       = @FC@
+CC       = @CC@
+FFLAGS   = @FFLAGS@
+CFLAGS   = @CFLAGS@
+LDFLAGS  = @LDFLAGS@
+
+FFTLIB   = @FFTLIB@
+NCLIB    = @NCLIB@
+
+F90SAC   = f90sac.o f90sac_csubs.o
+OBJECTS  = string_utility.o sa_io.o sa_math.o sa_fourier.o sa_array.o
+
+PROGRAMS = @PROGRAMS@
+ALL_PROGRAMS = tfreqfisher freqfisher timefisher timefisherCDF tdoa tdoa_test \
+               ccts
+
+# Modules are produced as a side effect of compiling, and the object lists
+# below are ordered so dependencies come first; keep make serial.
+.NOTPARALLEL:
+
+.PHONY: all clean distclean reconfigure
+
+all: $(PROGRAMS)
+
+%.o : %.c
+	$(CC) -c $(CFLAGS) $<
+
+%.o : %.f90
+	$(FC) -c $(FFLAGS) $<
+
+%.o : %.F90
+	$(FC) -c $(FFLAGS) $<
+
+ccts: $(F90SAC) $(OBJECTS) ccts.o
+	$(FC) $(F90SAC) $(OBJECTS) ccts.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)
+
+tdoa_test: $(OBJECTS) tdoa_test.o
+	$(FC) sa_math.o tdoa_test.o $(FFLAGS) -o $@
+
+tdoa: $(F90SAC) $(OBJECTS) tdoa.o
+	$(FC) $(F90SAC) $(OBJECTS) tdoa.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)
+
+timefisher: $(F90SAC) $(OBJECTS) timefisher.o
+	$(FC) $(F90SAC) $(OBJECTS) timefisher.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)
+
+timefisherCDF: $(F90SAC) $(OBJECTS) timefisherCDF.o
+	$(FC) $(F90SAC) $(OBJECTS) timefisherCDF.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB) $(NCLIB)
+
+freqfisher: $(F90SAC) $(OBJECTS) freqfisher.o
+	$(FC) $(F90SAC) $(OBJECTS) freqfisher.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)
+
+tfreqfisher: $(F90SAC) $(OBJECTS) tfreqfisher.o
+	$(FC) $(F90SAC) $(OBJECTS) tfreqfisher.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)
+
+clean:
+	rm -rf *.o *.mod *.i90 $(ALL_PROGRAMS)
+
+distclean: clean
+	rm -f Makefile config.log
+
+# Re-run configure with the same options it was last run with.
+reconfigure:
+	@CONFIGURE_CMD@
