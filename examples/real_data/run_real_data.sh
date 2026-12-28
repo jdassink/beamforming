@@ -41,7 +41,7 @@ ${script} \
     -th ${azimuth_range} -ct ${appvel_range} \
     -gt ${grid_type} -gr ${grid_return} \
     -dr ${data} -fs ${srate} -el ${skip_elements} \
-    -decon ${deconvolution}
+    -decon ${deconvolution} -v
 
 # You can further enhance detectability of signal 2 by applying a frequency filter and/or by
 # 'beaming' in the direction of the signal of interest (this corresponds to a wavenumber filter).
@@ -66,17 +66,17 @@ ${script} \
 # estimate the back azimuth and trace (apparent) velocity in a
 # least-squares sense. This method works better with larger time windows
 
-tbinsize='30'
-overlap='95'
-bandpass='0.1/5.0'
+# tbinsize='30'
+# overlap='95'
+# bandpass='0.1/5.0'
 
-${script} \
-    -n ${array_name} -m tdoa \
-    -st ${starttime} -et ${endtime} \
-    -bs ${tbinsize} -ov ${overlap} \
-    -fr ${bandpass} -inv ${inventory} \
-    -dr ${data} -fs ${srate} -el ${skip_elements} \
-    -decon ${deconvolution}
+# ${script} \
+#     -n ${array_name} -m tdoa \
+#     -st ${starttime} -et ${endtime} \
+#     -bs ${tbinsize} -ov ${overlap} \
+#     -fr ${bandpass} -inv ${inventory} \
+#     -dr ${data} -fs ${srate} -el ${skip_elements} \
+#     -decon ${deconvolution}
 
 # -------------------------------------------------------------------------------------------------
 
@@ -88,14 +88,14 @@ fbinsize='30'
 overlap='95'
 spectral_band='0.05/10.0/0.005/10'
 
-# FK+ Fisher (script uses beamforming results from timefisher)
-${script} \
-    -n ${array_name} -m tfreqfisher \
-    -st ${starttime} -et ${endtime} \
-    -bs ${fbinsize} -ov ${overlap} \
-    -fr ${spectral_band} -inv ${inventory} \
-    -dr ${data} -fs ${srate} -el ${skip_elements} \
-    -decon ${deconvolution} -tdm timefisher
+# # FK+ Fisher (script uses beamforming results from timefisher)
+# ${script} \
+#     -n ${array_name} -m tfreqfisher \
+#     -st ${starttime} -et ${endtime} \
+#     -bs ${fbinsize} -ov ${overlap} \
+#     -fr ${spectral_band} -inv ${inventory} \
+#     -dr ${data} -fs ${srate} -el ${skip_elements} \
+#     -decon ${deconvolution} -tdm timefisher
 
 # # FK Fisher (script beamforms over grid specified above)
 # ./array_process.py \

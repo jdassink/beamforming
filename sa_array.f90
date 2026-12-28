@@ -15,6 +15,8 @@
   end type
 
   double precision, parameter :: linear_max = 550.0
+  ! precision of the stacked samples: kind(1.d0), or kind(1.0) for speed
+  integer, parameter :: bk = kind(1.d0)
 
   contains
 
@@ -189,6 +191,210 @@
     end do
     !$omp end do
     !$omp end parallel
+  end subroutine
+
+
+  subroutine sample_lag_range(s_grid,n_instr,r,srate,lag_min,lag_max)
+    ! Smallest and largest sample delay over all beams and sensors
+    integer n_instr, lag_min, lag_max, lag, k, c
+    double precision srate
+    double precision, allocatable, dimension(:,:) :: r
+    type(Slowness) :: s_grid
+
+    lag_min = 0
+    lag_max = 0
+    do c=1,n_instr
+      do k=1,s_grid%n_beams
+        lag = nint(srate*(s_grid%px(k)*r(c,1) + s_grid%py(k)*r(c,2)))
+        lag_min = min(lag_min, lag)
+        lag_max = max(lag_max, lag)
+      end do
+    end do
+  end subroutine
+
+
+  logical function on_grid_edge(s_grid,k)
+    ! True if the grid ends at beam k, so that a maximum there is not resolved.
+    ! A bearing grid that covers the full circle has no edge, nor does an axis
+    ! with a single value (fixed bearing and/or trace velocity).
+    integer k
+    logical full_circle
+    type(Slowness) :: s_grid
+
+    full_circle = s_grid%bearing_max - s_grid%bearing_min + s_grid%dth > 360.d0 - 1.d-6
+
+    on_grid_edge = .false.
+    if (s_grid%n_b > 1 .and. .not. full_circle) then
+      on_grid_edge = s_grid%bi(k) == 1 .or. s_grid%bi(k) == s_grid%n_b
+    endif
+    if (s_grid%n_c > 1) then
+      on_grid_edge = on_grid_edge .or. s_grid%ci(k) == 1 .or. s_grid%ci(k) == s_grid%n_c
+    endif
+  end function
+
+
+  subroutine pad_timeseries(counts,n_samples,n_instr,pad,x,cum_sq)
+    ! Compact, zero-padded copy of the data, plus the running energy per sensor.
+    ! Energy of samples a..b is cum_sq(b,c) - cum_sq(a-1,c)
+    integer n_samples, n_instr, pad, c, i
+    double precision, allocatable, dimension(:,:) :: counts, cum_sq
+    real(bk), allocatable, dimension(:,:) :: x
+
+    allocate(x(1-pad:n_samples+pad,n_instr))
+    allocate(cum_sq(-pad:n_samples+pad,n_instr))
+    !$omp parallel do private(i)
+    do c=1,n_instr
+      x(:,c) = 0.
+      x(1:n_samples,c) = real(counts(1:n_samples,c),bk)
+      cum_sq(-pad,c) = 0.
+      do i=1-pad,n_samples+pad
+        cum_sq(i,c) = cum_sq(i-1,c) + dble(x(i,c))**2
+      end do
+    end do
+    !$omp end parallel do
+  end subroutine
+
+
+  subroutine padded_segment(x,start_sample,binsize,n_instr,pad,segment)
+    ! Copy of one window with pad samples on either side, with the sample
+    ! numbers of the record as index, for use in get_bestbeam
+    integer start_sample, binsize, n_instr, pad, first, last
+    real(bk), allocatable, dimension(:,:) :: x
+    double precision, allocatable, dimension(:,:) :: segment
+
+    first = start_sample - pad
+    last  = start_sample + binsize - 1 + pad
+    if (allocated(segment)) deallocate(segment)
+    allocate(segment(first:last,n_instr))
+    segment(first:last,:) = x(first:last,1:n_instr)
+  end subroutine
+
+
+  subroutine beamgrid_windows(bin_1,n_win,binsize,hop,srate,s_grid,n_instr,r,x,cum_sq,results)
+    ! Fisher ratio for all beams and for windows bin_1 .. bin_1+n_win-1
+    !
+    ! The delays of a beam do not depend on time, so each beam is stacked once
+    ! over a stretch of windows. Its sums are kept per hop and combined into
+    ! windows, so overlapping windows do not stack the same samples again.
+    integer, parameter :: strip = 8192, beam_block = 64
+    integer bin_1, n_win, binsize, hop, n_instr
+    double precision srate
+    double precision, allocatable, dimension(:,:) :: r, cum_sq, results
+    real(bk), allocatable, dimension(:,:) :: x
+    type(Slowness) :: s_grid
+
+    integer q, rem, w_strip, n_strips, n_blocks, is, ib, k, c, w, h, w_1, nw, n, s0, i0, i, a
+    integer lag(n_instr)
+    double precision f_dof, term_1, term_2, term_3, s_b, energy
+    real(bk), allocatable :: beam(:)
+    double precision, allocatable :: b_full(:), b_head(:), bb_full(:), bb_head(:)
+
+    f_dof = (1.*binsize*(n_instr-1))/(1.*n_instr*(binsize-1))
+
+    ! a window is q whole hops plus the first rem samples of the next one
+    q   = binsize / hop
+    rem = mod(binsize,hop)
+
+    w_strip  = min(n_win, max(strip/hop - q, 4*q))
+    n_strips = (n_win + w_strip - 1) / w_strip
+    n_blocks = (s_grid%n_beams + beam_block - 1) / beam_block
+
+    !$omp parallel default(shared) &
+    !$omp& private(is,ib,k,c,w,h,w_1,nw,n,s0,i0,i,a,lag,term_1,term_2,term_3,s_b,energy) &
+    !$omp& private(beam,b_full,b_head,bb_full,bb_head)
+    allocate(beam((w_strip+q)*hop))
+    allocate(b_full(w_strip+q), b_head(w_strip+q), bb_full(w_strip+q), bb_head(w_strip+q))
+
+    !$omp do collapse(2) schedule(dynamic)
+    do is=1,n_strips
+      do ib=1,n_blocks
+        w_1 = (is-1)*w_strip                  ! windows before this strip
+        nw  = min(w_strip, n_win - w_1)
+        s0  = (bin_1 - 1 + w_1)*hop           ! samples before this strip
+        n   = (nw-1)*hop + binsize
+
+        do k=(ib-1)*beam_block+1, min(ib*beam_block, s_grid%n_beams)
+          do c=1,n_instr
+            lag(c) = nint(srate*(s_grid%px(k)*r(c,1) + s_grid%py(k)*r(c,2)))
+          end do
+
+          call stack_beam(n,n_instr,lbound(x,1),ubound(x,1),x,s0,lag,beam)
+
+          do h=1,nw-1+q
+            i0 = (h-1)*hop
+            call segment_sums(rem,    beam(i0+1),    b_head(h),bb_head(h))
+            call segment_sums(hop-rem,beam(i0+rem+1),b_full(h),bb_full(h))
+            b_full(h)  = b_full(h)  + b_head(h)
+            bb_full(h) = bb_full(h) + bb_head(h)
+          end do
+          h = nw+q
+          b_head(h)  = 0.
+          bb_head(h) = 0.
+          if (rem > 0) call segment_sums(rem,beam((h-1)*hop+1),b_head(h),bb_head(h))
+
+          do w=1,nw
+            s_b    = sum(b_full(w:w+q-1))  + b_head(w+q)
+            term_1 = sum(bb_full(w:w+q-1)) + bb_head(w+q)
+            energy = 0.
+            do c=1,n_instr
+              a = s0 + (w-1)*hop - lag(c)
+              energy = energy + (cum_sq(a+binsize,c) - cum_sq(a,c))
+            end do
+            term_2 = s_b**2 / binsize
+            term_3 = energy
+            results(k,w_1+w) = f_dof*(term_1 - term_2)/(term_3 - term_1/n_instr)
+          end do
+        end do
+      end do
+    end do
+    !$omp end do
+    deallocate(beam,b_full,b_head,bb_full,bb_head)
+    !$omp end parallel
+  end subroutine
+
+
+  subroutine stack_beam(n,n_instr,lo,hi,x,s0,lag,beam)
+    ! Delay-and-sum, four sensors per pass to limit loads and stores of the beam
+    integer, intent(in) :: n, n_instr, lo, hi, s0, lag(n_instr)
+    real(bk), intent(in)  :: x(lo:hi,n_instr)
+    real(bk), intent(out) :: beam(n)
+    integer c, i, a1, a2, a3, a4
+
+    beam = 0.
+    do c=1,n_instr-3,4
+      a1 = s0 - lag(c)
+      a2 = s0 - lag(c+1)
+      a3 = s0 - lag(c+2)
+      a4 = s0 - lag(c+3)
+      do i=1,n
+        beam(i) = beam(i) + x(a1+i,c) + x(a2+i,c+1) + x(a3+i,c+2) + x(a4+i,c+3)
+      end do
+    end do
+    do c=4*(n_instr/4)+1,n_instr
+      a1 = s0 - lag(c)
+      do i=1,n
+        beam(i) = beam(i) + x(a1+i,c)
+      end do
+    end do
+  end subroutine
+
+
+  subroutine segment_sums(n,b,s,ss)
+    integer, intent(in) :: n
+    real(bk), intent(in) :: b(n)
+    double precision, intent(out) :: s, ss
+    real(bk) t, tt
+    integer i
+
+    t  = 0.
+    tt = 0.
+    !$omp simd reduction(+:t,tt)
+    do i=1,n
+      t  = t  + b(i)
+      tt = tt + b(i)*b(i)
+    end do
+    s  = t
+    ss = tt
   end subroutine
 
 
