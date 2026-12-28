@@ -233,6 +233,53 @@
   end function
 
 
+  subroutine prepare_windows(tbinsize,overlap,header,s_grid,n_instr,r,counts, &
+  &                          binsize,hop,n_bins,max_win,pad,x,cum_sq)
+    ! Windowing and padded data for beamgrid_windows
+    !
+    ! All windows that are within the record are used: window bin starts at
+    ! sample (bin-1)*hop+1, for bin = 1 .. n_bins. In the first and last ones, the
+    ! delayed segments of some sensors can extend beyond the record; zeros are
+    ! used there.
+    double precision, intent(in) :: tbinsize       ! window length [s]
+    integer, intent(in)  :: overlap                ! overlap [%]
+    integer, intent(in)  :: n_instr
+    type(WFHeader) :: header
+    type(Slowness) :: s_grid
+    double precision, allocatable, dimension(:,:) :: r, counts
+    integer, intent(out) :: binsize, hop           ! window length and step [samples]
+    integer, intent(out) :: n_bins                 ! number of windows
+    integer, intent(out) :: max_win                ! windows per call of beamgrid_windows
+    integer, intent(out) :: pad                    ! zeros before and after the record
+    real(bk), allocatable, dimension(:,:) :: x
+    double precision, allocatable, dimension(:,:) :: cum_sq
+    integer lag_min, lag_max
+
+    binsize = nint(tbinsize*header%srate)
+    hop     = max(1, int(binsize - binsize*overlap/100.))
+    n_bins  = 0
+    if (header%n_samples >= binsize) n_bins = (header%n_samples - binsize)/hop + 1
+
+    if (n_bins < 1) then
+      write(6,*) ''
+      write(6,*) 'ERROR: Record is shorter than the time bin. Exiting ...'
+      write(6,*) ''
+      call exit(1)
+    endif
+
+    ! Caps the array with results at roughly 256 MB
+    max_win = max(1, min(n_bins, 32000000/s_grid%n_beams))
+
+    call sample_lag_range(s_grid,n_instr,r,header%srate,lag_min,lag_max)
+    pad = max(lag_max,-lag_min)
+    write(6,*) ''
+    write(6,'(a32,f8.2,a)') ' Largest sensor delay : ', pad/header%srate, &
+  &   ' s (windows this close to either end of the record can use zeros)'
+
+    call pad_timeseries(counts,header%n_samples,n_instr,pad,x,cum_sq)
+  end subroutine
+
+
   subroutine pad_timeseries(counts,n_samples,n_instr,pad,x,cum_sq)
     ! Compact, zero-padded copy of the data, plus the running energy per sensor.
     ! Energy of samples a..b is cum_sq(b,c) - cum_sq(a-1,c)

@@ -143,16 +143,15 @@
     use td_fisher
     implicit none
 
-    integer   k, n_instr, alloc_samples, alloc_instr, ci, bi
+    integer   k, n_instr, alloc_samples, alloc_instr
     integer   bin, n_bins, binsize, overlap, start_sample, end_sample
-    double precision fisher, px, py, bearing, trcvel, prms, p2p, time, tbinsize
+    double precision px, py, prms, p2p, time, tbinsize
 
     type(Slowness) :: s_grid
     type(Frequency) :: freq
     type(WFHeader) :: header
 
-    integer   bin_1, n_win, max_win, lag_min, lag_max, pad, w, first_bin, last_bin, beam_bin
-    double precision, allocatable, dimension(:) :: results
+    integer   bin_1, n_win, max_win, pad, w, hop, beam_bin
     double precision, allocatable, dimension(:,:) :: r, counts, bestbeam, cum_sq, results_win, segment
     real(bk), allocatable, dimension(:,:) :: x
     character(40), allocatable, dimension (:) :: timeseries
@@ -170,7 +169,6 @@
 
     allocate(counts(alloc_samples,n_instr))
     allocate(bestbeam(alloc_samples,1))
-    allocate(results(s_grid%n_beams))
 
     write(6,*) ' '
     write(6,*) ' '
@@ -200,61 +198,35 @@
     open (unit=30, file='timefisher.dat')
     fid_beam = 'bestbeam.sac'
     
-    binsize = nint(tbinsize*header%srate)
-    overlap = max(1, int(binsize - binsize*overlap/100.))
+    call prepare_windows(tbinsize,overlap,header,s_grid,n_instr,r,counts, &
+  &                      binsize,hop,n_bins,max_win,pad,x,cum_sq)
 
-    ! Use all windows that are within the record. In the first and last ones, the
-    ! delayed segments of some sensors can extend beyond it; zeros are used there.
-    first_bin = 1
-    last_bin  = 0
-    if (header%n_samples >= binsize) last_bin = (header%n_samples - binsize)/overlap + 1
-    n_bins = last_bin
-
-    if (n_bins < 1) then
-      write(6,*) ''
-      write(6,*) 'ERROR: Record is shorter than the time bin. Exiting ...'
-      write(6,*) ''
-      call exit(1)
-    endif
-
-    call sample_lag_range(s_grid,n_instr,r,header%srate,lag_min,lag_max)
-    pad = max(lag_max,-lag_min)
-    write(6,*) ''
-    write(6,'(a32,f8.2,a)') ' Largest sensor delay : ', pad/header%srate, &
-  &   ' s (windows this close to either end of the record can use zeros)'
-
-    call pad_timeseries(counts,header%n_samples,n_instr,pad,x,cum_sq)
-
-    ! Windows handled per call; caps results_win at roughly 256 MB
-    max_win = max(1, min(n_bins, 32000000/s_grid%n_beams))
     allocate(results_win(s_grid%n_beams,max_win))
 
-    do bin_1 = first_bin, last_bin, max_win
-     n_win = min(max_win, last_bin - bin_1 + 1)
-     call beamgrid_windows(bin_1,n_win,binsize,overlap,header%srate,s_grid,n_instr,r,x,cum_sq,results_win)
+    do bin_1 = 1, n_bins, max_win
+     n_win = min(max_win, n_bins - bin_1 + 1)
+     call beamgrid_windows(bin_1,n_win,binsize,hop,header%srate,s_grid,n_instr,r,x,cum_sq,results_win)
 
      do w = 1, n_win
       bin           = bin_1 + w - 1
-      start_sample  = (bin-1)*overlap+1
+      start_sample  = (bin-1)*hop+1
       end_sample    = start_sample + (binsize-1)
       time          = header%tzero + ((start_sample + end_sample-1) / 2.d0 ) / header%srate
 
-      results       = results_win(:,w)
-
       if (s_grid%max_all .eq. 'max') then
-       call beamgrid_maximum(results,k)
+       k  = maxloc(results_win(:,w), dim=1)
        px = s_grid%px(k)
        py = s_grid%py(k)
 
-       ! get_bestbeam stores every (binsize/overlap)-th window; also store the
+       ! get_bestbeam stores every (binsize/hop)-th window; also store the
        ! first and last one, so that the best beam covers all windows
        beam_bin = bin
-       if (bin == first_bin .or. bin == last_bin) beam_bin = 0
+       if (bin == 1 .or. bin == n_bins) beam_bin = 0
        call padded_segment(x,start_sample,binsize,n_instr,pad,segment)
-       call get_bestbeam(beam_bin,start_sample,header,segment,binsize,n_instr,overlap,r,px,py,bestbeam,prms,p2p,freq)
+       call get_bestbeam(beam_bin,start_sample,header,segment,binsize,n_instr,hop,r,px,py,bestbeam,prms,p2p,freq)
 
        if (.not. on_grid_edge(s_grid,k)) then
-        write (30,98) time, results(k), s_grid%bearing(s_grid%bi(k)), &
+        write (30,98) time, results_win(k,w), s_grid%bearing(s_grid%bi(k)), &
   &                  s_grid%trcvel(s_grid%ci(k)), px, py, prms, p2p, &
   &                  n_instr, freq%center, freq%bandwith, freq%rms
         98 format (f10.2, 1x, f10.2, 1x, f8.2, 1x, f8.2, 1x, e15.8, 1x, e15.8, 1x, &
@@ -263,7 +235,7 @@
 
       elseif (s_grid%max_all .eq. 'all') then
        do k=1,s_grid%n_beams
-        write (30,99) time, results(k), s_grid%bearing(s_grid%bi(k)), s_grid%trcvel(s_grid%ci(k)), n_instr
+        write (30,99) time, results_win(k,w), s_grid%bearing(s_grid%bi(k)), s_grid%trcvel(s_grid%ci(k)), n_instr
         99 format (f10.2, 1x, f10.2, 1x, f8.2, 1x, f8.2, 1x, i2)
        end do
        write (30,*) ''
@@ -288,7 +260,6 @@
     deallocate(r)
     deallocate(counts)
     deallocate(bestbeam)
-    deallocate(results)
     deallocate(results_win)
     deallocate(x)
     deallocate(cum_sq)
