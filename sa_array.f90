@@ -9,12 +9,16 @@
    double precision dc, dth
    double precision bearing_min, bearing_max, trcvel_min, trcvel_max
    double precision, allocatable, dimension (:) :: bearing, trcvel, px, py
+   ! axes of the square grid, instead of bearing and trcvel
+   double precision, allocatable, dimension (:) :: px_axis, py_axis
    integer, allocatable, dimension (:) :: bi, ci
    integer n_beams, n_c, n_b
    character(40) grid_type, tele_local, max_all
   end type
 
   double precision, parameter :: linear_max = 550.0
+  ! default number of sponge beams along px and py
+  integer, parameter :: sponge_n_default = 101
   ! precision of the stacked samples: kind(1.d0), or kind(1.0) for speed
   integer, parameter :: bk = kind(1.d0)
 
@@ -148,6 +152,75 @@
 
   end subroutine
 
+  subroutine span_square_grid(s_grid)
+    ! Regular grid in (px,py), as alternative for span_slowness_grid
+    !
+    ! The six grid parameters are px_min, px_max, dpx, py_min, py_max, dpy [s/m]
+    ! instead of those of bearing and trace velocity. bi and ci are the indices
+    ! along px and py.
+    type(Slowness) :: s_grid
+    double precision px_min, px_max, dpx, py_min, py_max, dpy
+    integer k
+
+    px_min = s_grid%bearing_min
+    px_max = s_grid%bearing_max
+    dpx    = s_grid%dth
+    py_min = s_grid%trcvel_min
+    py_max = s_grid%trcvel_max
+    dpy    = s_grid%dc
+
+    if (px_max < px_min .or. py_max < py_min .or. .not. dpx > 0. .or. .not. dpy > 0.) then
+      write(6,*) 'ERROR: square grid needs <px_min> <px_max> <dpx> <py_min> <py_max> <dpy>. Exiting ...'
+      call exit(1)
+    endif
+    if (max(abs(px_min),abs(px_max),abs(py_min),abs(py_max)) > 0.1) then
+      write(6,*) 'ERROR: slowness larger than 0.1 s/m; the square grid must be given in s/m. Exiting ...'
+      call exit(1)
+    endif
+
+    s_grid%n_b = nint((px_max - px_min)/dpx) + 1
+    s_grid%n_c = nint((py_max - py_min)/dpy) + 1
+    allocate(s_grid%px_axis(s_grid%n_b), s_grid%py_axis(s_grid%n_c))
+    call linspace(from=px_min, to=px_max, array=s_grid%px_axis)
+    call linspace(from=py_min, to=py_max, array=s_grid%py_axis)
+    ! exactly zero at the origin
+    where (abs(s_grid%px_axis) < 1.d-6*dpx) s_grid%px_axis = 0.
+    where (abs(s_grid%py_axis) < 1.d-6*dpy) s_grid%py_axis = 0.
+
+    s_grid%n_beams = s_grid%n_b * s_grid%n_c
+    allocate(s_grid%px(s_grid%n_beams), s_grid%py(s_grid%n_beams))
+    allocate(s_grid%bi(s_grid%n_beams), s_grid%ci(s_grid%n_beams))
+    do k=1,s_grid%n_beams
+      call s_grid_1d_to_2d_index(k,s_grid%n_b,s_grid%bi(k),s_grid%ci(k))
+      s_grid%px(k) = s_grid%px_axis(s_grid%bi(k))
+      s_grid%py(k) = s_grid%py_axis(s_grid%ci(k))
+    end do
+  end subroutine
+
+
+  logical function is_square(s_grid)
+    type(Slowness), intent(in) :: s_grid
+    is_square = s_grid%tele_local == 'square'
+  end function
+
+
+  subroutine beam_direction(s_grid,k,bearing,trcvel)
+    ! Bearing and trace velocity of beam k. The latter is infinite at the origin.
+    type(Slowness), intent(in) :: s_grid
+    integer, intent(in) :: k
+    double precision, intent(out) :: bearing, trcvel
+    double precision px, py
+
+    if (is_square(s_grid)) then
+      px = s_grid%px(k)
+      py = s_grid%py(k)
+      call convert_slowness(px,py,bearing,trcvel)
+    else
+      bearing = s_grid%bearing(s_grid%bi(k))
+      trcvel  = s_grid%trcvel(s_grid%ci(k))
+    endif
+  end subroutine
+
   subroutine s_grid_1d_to_2d_index(k,width_grid,bi,ci)
    integer k, bi, ci, width_grid
 
@@ -213,6 +286,83 @@
   end subroutine
 
 
+  logical function sponge_option(arg,factor,n_axis)
+    ! Read --sponge=X or --sponge-n=N; false if arg is something else
+    character(*), intent(in) :: arg
+    double precision, intent(inout) :: factor
+    integer, intent(inout) :: n_axis
+    integer eof
+
+    sponge_option = .true.
+    if (index(arg,'--sponge=') == 1) then
+      read(arg(10:),*,iostat=eof) factor
+      if (eof /= 0 .or. .not. factor > 1.) then
+        write(6,*) 'ERROR: --sponge needs a number larger than 1. Exiting ...'
+        call exit(1)
+      endif
+    elseif (index(arg,'--sponge-n=') == 1) then
+      read(arg(12:),*,iostat=eof) n_axis
+      if (eof /= 0 .or. n_axis < 3) then
+        write(6,*) 'ERROR: --sponge-n needs a whole number of at least 3. Exiting ...'
+        call exit(1)
+      endif
+    else
+      sponge_option = .false.
+    endif
+  end function
+
+
+  subroutine span_sponge_grid(s_grid,factor,n_axis,sponge)
+    ! Square (px,py) grid of beams around the slowness grid of interest
+    !
+    ! It runs from -factor*p_max to factor*p_max in both directions, with p_max the
+    ! largest horizontal slowness of s_grid, and includes the origin. Beams that
+    ! are within s_grid are left out. The sponge beams are only used to find out
+    ! if the maximum of s_grid is a real maximum, or the flank of one outside it.
+    ! Not for the square grid, which covers the area around the origin itself.
+    type(Slowness), intent(in)  :: s_grid
+    double precision, intent(in) :: factor
+    integer, intent(in) :: n_axis                  ! beams per axis
+    type(Slowness), intent(out) :: sponge
+    double precision p_max, dp, px, py, bearing, trcvel, c_low, c_high, b_mid, b_half
+    integer i, j, pass, n, n_half, n_c
+
+    n_half = max(1, n_axis/2)                      ! -n_half .. n_half has the origin
+    p_max  = 1.d0/minval(s_grid%trcvel)
+    dp     = factor*p_max/n_half
+
+    ! limits of s_grid, half a grid step beyond its outer beams
+    n_c    = s_grid%n_c
+    c_low  = s_grid%trcvel(1)   - 0.5d0*s_grid%dc
+    c_high = s_grid%trcvel(n_c) + 0.5d0*s_grid%dc
+    if (n_c > 1) c_high = s_grid%trcvel(n_c) + 0.5d0*(s_grid%trcvel(n_c) - s_grid%trcvel(n_c-1))
+    b_mid  = 0.5d0*(s_grid%bearing_min + s_grid%bearing_max)
+    b_half = 0.5d0*(s_grid%bearing_max - s_grid%bearing_min + s_grid%dth)
+
+    do pass=1,2                                    ! count, then store
+      n = 0
+      do j=-n_half,n_half
+        do i=-n_half,n_half
+          px = i*dp
+          py = j*dp
+          if (i /= 0 .or. j /= 0) then
+            call convert_slowness(px,py,bearing,trcvel)
+            if (trcvel > c_low .and. trcvel < c_high .and. &
+  &             abs(modulo(bearing - b_mid + 180.d0, 360.d0) - 180.d0) <= b_half) cycle
+          endif
+          n = n + 1
+          if (pass == 2) then
+            sponge%px(n) = px
+            sponge%py(n) = py
+          endif
+        end do
+      end do
+      if (pass == 1) allocate(sponge%px(n), sponge%py(n))
+    end do
+    sponge%n_beams = n
+  end subroutine
+
+
   logical function on_grid_edge(s_grid,k)
     ! True if the grid ends at beam k, so that a maximum there is not resolved.
     ! A bearing grid that covers the full circle has no edge, nor does an axis
@@ -221,7 +371,8 @@
     logical full_circle
     type(Slowness) :: s_grid
 
-    full_circle = s_grid%bearing_max - s_grid%bearing_min + s_grid%dth > 360.d0 - 1.d-6
+    full_circle = .not. is_square(s_grid) .and. &
+  &               s_grid%bearing_max - s_grid%bearing_min + s_grid%dth > 360.d0 - 1.d-6
 
     on_grid_edge = .false.
     if (s_grid%n_b > 1 .and. .not. full_circle) then
@@ -234,7 +385,7 @@
 
 
   subroutine prepare_windows(tbinsize,overlap,header,s_grid,n_instr,r,counts, &
-  &                          binsize,hop,n_bins,max_win,pad,x,cum_sq)
+  &                          binsize,hop,n_bins,max_win,pad,x,cum_sq,sponge)
     ! Windowing and padded data for beamgrid_windows
     !
     ! All windows that are within the record are used: window bin starts at
@@ -253,6 +404,7 @@
     integer, intent(out) :: pad                    ! zeros before and after the record
     real(bk), allocatable, dimension(:,:) :: x
     double precision, allocatable, dimension(:,:) :: cum_sq
+    type(Slowness), optional :: sponge             ! has larger delays than s_grid
     integer lag_min, lag_max
 
     binsize = nint(tbinsize*header%srate)
@@ -275,6 +427,11 @@
     write(6,*) ''
     write(6,'(a32,f8.2,a)') ' Largest sensor delay : ', pad/header%srate, &
   &   ' s (windows this close to either end of the record can use zeros)'
+
+    if (present(sponge)) then
+      call sample_lag_range(sponge,n_instr,r,header%srate,lag_min,lag_max)
+      pad = max(pad,lag_max,-lag_min)
+    endif
 
     call pad_timeseries(counts,header%n_samples,n_instr,pad,x,cum_sq)
   end subroutine

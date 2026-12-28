@@ -121,6 +121,10 @@ def array_processing(st, proc, verbose):
         f'{proc.grid_type} {proc.grid_return} sac {data_files}'
         if not proc.bestbeam:
             cmd += ' --no-bestbeam'
+        if proc.sponge:
+            cmd += f' --sponge={proc.sponge}'
+        if proc.sponge_n:
+            cmd += f' --sponge-n={proc.sponge_n}'
 
     elif proc.method == 'timefisherCDF':
         print (' - Time-domain Fisher analysis...')
@@ -298,7 +302,9 @@ def process_cli(argv):
         nargs='?', type=parameter_list, metavar='c_min/c_max/dc'
         )
     parser.add_argument('-gt', '--grid_type',
-        nargs='?', type=str, choices=['tele','local']
+        nargs='?', type=str, choices=['tele','local','square'],
+        help='square (timefisher and timefisherCDF): give px_min/px_max/dpx with '
+             '-th= and py_min/py_max/dpy with -ct=, in s/m'
         )
     parser.add_argument('-gr', '--grid_return',
         nargs='?', type=str, choices=['max','all']
@@ -327,6 +333,12 @@ def process_cli(argv):
     parser.add_argument('--bestbeam', default=True,
                         action=argparse.BooleanOptionalAction,
                         help='Write the best beam as SAC file (timefisher only)')
+
+    parser.add_argument('--sponge', type=float, metavar='X',
+                        help='Add beams around the slowness grid, up to X times '
+                             'its largest slowness (timefisher only)')
+    parser.add_argument('--sponge-n', type=int, metavar='N',
+                        help='Number of sponge beams along px and py')
 
     parser.add_argument('-v', dest='verbose', action='store_true')
     args = parser.parse_args()

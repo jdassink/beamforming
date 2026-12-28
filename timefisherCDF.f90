@@ -21,9 +21,11 @@
     end if
   end subroutine check
 
-  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,t0_epoch,s_grid,r,file_format,timeseries,write_beam,write_pxpy)
-    integer i, n_instr, overlap, iargc, n_args, t0_epoch
+  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,t0_epoch,s_grid,r,file_format,timeseries,write_beam,write_pxpy, &
+  &                            sponge_factor,sponge_n)
+    integer i, n_instr, overlap, iargc, n_args, t0_epoch, sponge_n
     logical write_beam, write_pxpy
+    double precision sponge_factor
     double precision tbinsize
     character(40), allocatable, dimension (:) :: timeseries
     character(40) coordinates, file_format, dummy
@@ -42,13 +44,15 @@
     n_args     = iargc()
     write_beam = .true.
     write_pxpy = .false.
+    sponge_factor = 0.
+    sponge_n      = sponge_n_default
     do while (n_args > 13)
       call getarg(n_args, dummy)
       if (dummy == '--no-bestbeam') then
         write_beam = .false.
       elseif (dummy == '--pxpy') then
         write_pxpy = .true.
-      else
+      elseif (.not. sponge_option(dummy,sponge_factor,sponge_n)) then
         exit
       endif
       n_args = n_args - 1
@@ -112,17 +116,23 @@
     write(6,*) '------'
     write(6,*) 'timefisherCDF <coordinate file> <binsize> <overlap> <t0_epoch>'
     write(6,*) '                  <th_min> <th_max> <dth> <c_min> <c_max> <dc>'
-    write(6,*) '                  <tele|local> <max|all> <ascii|sac> <input ASCII/SAC>'
-    write(6,*) '                  [--no-bestbeam] [--pxpy]'
+    write(6,*) '                  <tele|local|square> <max|all> <ascii|sac> <input ASCII/SAC>'
+    write(6,*) '                  [--no-bestbeam] [--pxpy] [--sponge=<X>] [--sponge-n=<N>]'
     write(6,*) ' '
     write(6,*) ' '
     write(6,*) ' - Order of coordinates must match the order of input files'
     write(6,*) ' - Sample rate must be provided in the input file'
     write(6,*) ' - max  | all   : all also writes the Fisher ratio of all beams'
     write(6,*) ' - tele | local : toggle between far or near-field grid'
+    write(6,*) ' - square       : regular grid in horizontal slowness. The grid parameters are then'
+    write(6,*) '                  <px_min> <px_max> <dpx> <py_min> <py_max> <dpy> in s/m. --sponge is not used.'
     write(6,*) ' - Options, after the input files:'
     write(6,*) '     --no-bestbeam : do not write bestbeam.sac'
     write(6,*) '     --pxpy        : also write the Fisher ratio on a regular (px,py) grid'
+    write(6,*) '     --sponge=<X>  : add beams around the grid, up to X times its largest slowness'
+    write(6,*) '                     (X > 1), and write their maximum per window. If that is higher'
+    write(6,*) '                     than the maximum of the grid, the source is outside the grid.'
+    write(6,'(a,i0,a)') '      --sponge-n=<N>: number of these beams along px and py (default ', sponge_n_default, ')'
     write(6,*) ' '
     write(6,*) 'Example: '
     write(6,*) '-------- '
@@ -141,6 +151,9 @@
     write(6,*) '   Fisher_ratio_trace_velocity (time, trace_velocity) maximum over back azimuth'
     write(6,*) '   Fisher_ratio (time, trace_velocity, back_azimuth)  only with all'
     write(6,*) '   Fisher_ratio_pxpy (time, py_grid, px_grid)         only with --pxpy'
+    write(6,*) '   With square: Fisher_ratio_px (time, px), Fisher_ratio_py (time, py) and'
+    write(6,*) '   Fisher_ratio (time, py, px)'
+    write(6,*) '   Fisher_ratio_sponge (time)                         only with --sponge'
     write(6,*) ' '
     write(6,*) ' Bestbeam output is written out as SAC file <bestbeam.sac> (max only)'
     write(6,*) '________________________________________________________________________'
@@ -233,13 +246,13 @@
     integer   bin, n_bins, binsize, overlap, start_sample, end_sample, t0_epoch
     double precision px, py, prms, p2p, tbinsize
 
-    type(Slowness) :: s_grid
+    type(Slowness) :: s_grid, sponge
     type(Frequency) :: freq
     type(WFHeader) :: header
 
     integer   bin_1, n_win, max_win, pad, w, hop, beam_bin
     double precision, allocatable, dimension(:) :: time
-    double precision, allocatable, dimension(:,:) :: r, counts, bestbeam, cum_sq, segment
+    double precision, allocatable, dimension(:,:) :: r, counts, bestbeam, cum_sq, segment, sponge_win
     double precision, allocatable, target, dimension(:,:) :: results_win
     double precision, pointer, contiguous, dimension(:,:,:) :: resultsCDF
     real(bk), allocatable, dimension(:,:) :: x
@@ -248,6 +261,8 @@
     character*600 x_m, y_m, z_m
 
     logical write_beam, write_pxpy
+    double precision sponge_factor
+    integer sponge_n
 
     ! NetCDF stuff
     character (len = *), parameter :: nc_file = 'timefisher.nc'
@@ -255,10 +270,12 @@
     ! When we create netCDF files, variables and dimensions, we get back an ID for each one.
     integer :: ncid, b_dimid, c_dimid, t_dimid, px_dimid, py_dimid
     integer :: t_varid, b_varid, c_varid, s_varid, px_varid, py_varid
-    integer :: f_varid, fb_varid, fc_varid, fp_varid, pxg_varid, pyg_varid
+    integer :: f_varid, fb_varid, fc_varid, fp_varid, fs_varid, pxg_varid, pyg_varid
     integer :: n_chunk, i, j, now(8)
     character(1000) command
     character(19) now_string
+    character(40) f_coordinates
+    double precision, allocatable, dimension(:,:) :: bearing, trcvel
     double precision, allocatable, dimension(:) :: px_grid, py_grid
     integer, allocatable, dimension(:,:) :: beam
     real, allocatable, dimension(:,:) :: f_pxpy
@@ -269,8 +286,20 @@
     allocate(timeseries(alloc_instr))
     allocate(r(alloc_instr,5))
 
-    call get_cmd_parameters(n_instr,tbinsize,overlap,t0_epoch,s_grid,r,file_format,timeseries,write_beam,write_pxpy)
-    call span_slowness_grid(s_grid)
+    call get_cmd_parameters(n_instr,tbinsize,overlap,t0_epoch,s_grid,r,file_format,timeseries,write_beam,write_pxpy, &
+  &                         sponge_factor,sponge_n)
+    if (is_square(s_grid)) then
+      call span_square_grid(s_grid)
+    else
+      call span_slowness_grid(s_grid)
+    endif
+    if (is_square(s_grid)) write_pxpy = .false.    ! is what the square grid already has
+    sponge%n_beams = 0
+    if (is_square(s_grid) .and. sponge_factor > 0.) then
+      write(6,*) 'NOTE: --sponge is not used with the square grid'
+      sponge_factor = 0.
+    endif
+    if (sponge_factor > 0.) call span_sponge_grid(s_grid,sponge_factor,sponge_n,sponge)
 
     allocate(counts(alloc_samples,n_instr))
     allocate(bestbeam(alloc_samples,1))
@@ -292,19 +321,33 @@
     write(6,'(a32,f8.2,a4)') ' Time bin length      : ', tbinsize, ' s'
     write(6,'(a32,f8.2,a4)') ' Time bin overlap     : ', overlap/100.*tbinsize, ' s'
     write(6,*) ''
-    write(6,'(a32,f5.1,a4)') ' Trace velocity resolution : ', s_grid%dc, ' m/s'
-    write(6,'(a32,f5.1,a4)') ' Bearing resolution : ', s_grid%dth, ' deg'
-    write(6,*) ''
+    if (is_square(s_grid)) then
+      write(6,'(a32,2(f9.6,a))') ' Slowness resolution : ', s_grid%dth, ' (px)  ', s_grid%dc, ' (py) s/m'
+      write(6,'(a32,2(a,f9.6,a,f9.6),a)') ' Slowness domain : ', '[ ', s_grid%bearing_min, ' - ', &
+  &     s_grid%bearing_max, ' ] x [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] s/m'
+      write(6,*) ''
+    else
+      write(6,'(a32,f5.1,a4)') ' Trace velocity resolution : ', s_grid%dc, ' m/s'
+      write(6,'(a32,f5.1,a4)') ' Bearing resolution : ', s_grid%dth, ' deg'
+      write(6,*) ''
 
-    write(6,'(a32,f8.2,a3,f8.2,a6)') ' Trace velocity domain : [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] m/s'
-    write(6,'(a32,f8.2,a3,f8.2,a6)') ' Bearing domain : [ ', s_grid%bearing_min, ' - ', s_grid%bearing_max, ' ] deg'
-    write(6,*) ''
+      write(6,'(a32,f8.2,a3,f8.2,a6)') ' Trace velocity domain : [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] m/s'
+      write(6,'(a32,f8.2,a3,f8.2,a6)') ' Bearing domain : [ ', s_grid%bearing_min, ' - ', s_grid%bearing_max, ' ] deg'
+      write(6,*) ''
+    endif
     write(6,'(a32,a3)') ' Output type : ', s_grid%max_all
 
     fid_beam = 'bestbeam.sac'
     
-    call prepare_windows(tbinsize,overlap,header,s_grid,n_instr,r,counts, &
-  &                      binsize,hop,n_bins,max_win,pad,x,cum_sq)
+    if (sponge%n_beams > 0) then
+      write(6,'(a32,i8,a,f8.5,a)') ' Sponge beams : ', sponge%n_beams, ' up to ', maxval(sponge%px), ' s/m'
+      call prepare_windows(tbinsize,overlap,header,s_grid,n_instr,r,counts, &
+  &                        binsize,hop,n_bins,max_win,pad,x,cum_sq,sponge)
+      allocate(sponge_win(sponge%n_beams,max_win))
+    else
+      call prepare_windows(tbinsize,overlap,header,s_grid,n_instr,r,counts, &
+  &                        binsize,hop,n_bins,max_win,pad,x,cum_sq)
+    endif
 
     ! Create the NetCDF file. Remove an existing one first, as it cannot be
     ! overwritten while another program (such as Python) has it open
@@ -336,44 +379,76 @@
     call check(nf90_put_att(ncid, NF90_GLOBAL, "start_time_epoch_s", t0_epoch))
     call check(nf90_put_att(ncid, NF90_GLOBAL, "binsize_s", tbinsize))
     call check(nf90_put_att(ncid, NF90_GLOBAL, "overlap_percentage", 100-nint(100.0*hop/binsize)))
-    call check(nf90_put_att(ncid, NF90_GLOBAL, "trace_velocity_minimum_mps", s_grid%trcvel_min))
-    call check(nf90_put_att(ncid, NF90_GLOBAL, "trace_velocity_maximum_mps", s_grid%trcvel_max))
-    call check(nf90_put_att(ncid, NF90_GLOBAL, "trace_velocity_resolution_mps", s_grid%dc))
-    call check(nf90_put_att(ncid, NF90_GLOBAL, "back_azimuth_minimum_deg", s_grid%bearing_min))
-    call check(nf90_put_att(ncid, NF90_GLOBAL, "back_azimuth_maximum_deg", s_grid%bearing_max))
-    call check(nf90_put_att(ncid, NF90_GLOBAL, "back_azimuth_resolution_deg", s_grid%dth))
+    if (is_square(s_grid)) then
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "slowness_grid", "square: regular in px and py"))
+    else
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "slowness_grid", "cylindrical: back azimuth and trace velocity"))
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "trace_velocity_minimum_mps", s_grid%trcvel_min))
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "trace_velocity_maximum_mps", s_grid%trcvel_max))
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "trace_velocity_resolution_mps", s_grid%dc))
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "back_azimuth_minimum_deg", s_grid%bearing_min))
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "back_azimuth_maximum_deg", s_grid%bearing_max))
+      call check(nf90_put_att(ncid, NF90_GLOBAL, "back_azimuth_resolution_deg", s_grid%dth))
+    endif
 
     ! Dimensions have the name of their coordinate variable, as CF requires
     call check( nf90_def_dim(ncid, "time",           n_bins,     t_dimid) )
-    call check( nf90_def_dim(ncid, "back_azimuth",   s_grid%n_b, b_dimid) )
-    call check( nf90_def_dim(ncid, "trace_velocity", s_grid%n_c, c_dimid) )
-
     call def_variable(ncid, "time", NF90_DOUBLE, (/ t_dimid /), t_varid, &
   &                   "seconds since "//epoch_to_string(t0_epoch), "centre of the time window")
     call check( nf90_put_att(ncid, t_varid, "standard_name", "time") )
     call check( nf90_put_att(ncid, t_varid, "calendar", "standard") )
     call check( nf90_put_att(ncid, t_varid, "axis", "T") )
-    call def_variable(ncid, "back_azimuth", NF90_DOUBLE, (/ b_dimid /), b_varid, &
-  &                   "degree", "back azimuth, clockwise from north")
-    call def_variable(ncid, "trace_velocity", NF90_DOUBLE, (/ c_dimid /), c_varid, &
-  &                   "m s-1", "trace velocity")
-    call def_variable(ncid, "slowness", NF90_DOUBLE, (/ c_dimid /), s_varid, &
-  &                   "s m-1", "horizontal slowness")
-    call def_variable(ncid, "px", NF90_DOUBLE, (/ b_dimid, c_dimid /), px_varid, "s m-1", "east"//towards)
-    call def_variable(ncid, "py", NF90_DOUBLE, (/ b_dimid, c_dimid /), py_varid, "s m-1", "north"//towards)
+    ! The slowness grid: b is the axis of bearing or px, c that of trace velocity or py
+    if (is_square(s_grid)) then
+      call check( nf90_def_dim(ncid, "px", s_grid%n_b, b_dimid) )
+      call check( nf90_def_dim(ncid, "py", s_grid%n_c, c_dimid) )
 
-    call def_variable(ncid, "Fisher_ratio_back_azimuth", NF90_FLOAT, (/ b_dimid, t_dimid /), fb_varid, &
-  &                   "1", "maximum Fisher ratio over trace velocity")
-    call def_variable(ncid, "Fisher_ratio_trace_velocity", NF90_FLOAT, (/ c_dimid, t_dimid /), fc_varid, &
-  &                   "1", "maximum Fisher ratio over back azimuth")
-    call check( nf90_put_att(ncid, fc_varid, "coordinates", "slowness") )
+      call def_variable(ncid, "px", NF90_DOUBLE, (/ b_dimid /), b_varid, "s m-1", "east"//towards)
+      call def_variable(ncid, "py", NF90_DOUBLE, (/ c_dimid /), c_varid, "s m-1", "north"//towards)
+      call def_variable(ncid, "back_azimuth", NF90_DOUBLE, (/ b_dimid, c_dimid /), px_varid, &
+  &                     "degree", "back azimuth, clockwise from north")
+      call def_variable(ncid, "trace_velocity", NF90_DOUBLE, (/ b_dimid, c_dimid /), py_varid, &
+  &                     "m s-1", "trace velocity")
+
+      call def_variable(ncid, "Fisher_ratio_px", NF90_FLOAT, (/ b_dimid, t_dimid /), fb_varid, &
+  &                     "1", "maximum Fisher ratio over py")
+      call def_variable(ncid, "Fisher_ratio_py", NF90_FLOAT, (/ c_dimid, t_dimid /), fc_varid, &
+  &                     "1", "maximum Fisher ratio over px")
+      f_coordinates = "back_azimuth trace_velocity"
+    else
+      call check( nf90_def_dim(ncid, "back_azimuth",   s_grid%n_b, b_dimid) )
+      call check( nf90_def_dim(ncid, "trace_velocity", s_grid%n_c, c_dimid) )
+
+      call def_variable(ncid, "back_azimuth", NF90_DOUBLE, (/ b_dimid /), b_varid, &
+    &                   "degree", "back azimuth, clockwise from north")
+      call def_variable(ncid, "trace_velocity", NF90_DOUBLE, (/ c_dimid /), c_varid, &
+    &                   "m s-1", "trace velocity")
+      call def_variable(ncid, "slowness", NF90_DOUBLE, (/ c_dimid /), s_varid, &
+    &                   "s m-1", "horizontal slowness")
+      call def_variable(ncid, "px", NF90_DOUBLE, (/ b_dimid, c_dimid /), px_varid, "s m-1", "east"//towards)
+      call def_variable(ncid, "py", NF90_DOUBLE, (/ b_dimid, c_dimid /), py_varid, "s m-1", "north"//towards)
+
+      call def_variable(ncid, "Fisher_ratio_back_azimuth", NF90_FLOAT, (/ b_dimid, t_dimid /), fb_varid, &
+    &                   "1", "maximum Fisher ratio over trace velocity")
+      call def_variable(ncid, "Fisher_ratio_trace_velocity", NF90_FLOAT, (/ c_dimid, t_dimid /), fc_varid, &
+    &                   "1", "maximum Fisher ratio over back azimuth")
+      call check( nf90_put_att(ncid, fc_varid, "coordinates", "slowness") )
+      f_coordinates = "slowness px py"
+    endif
 
     ! Chunks of about 1 MB
     if (s_grid%max_all .eq. 'all') then
       n_chunk = max(1, min(n_bins, 250000/s_grid%n_beams))
       call def_variable(ncid, "Fisher_ratio", NF90_FLOAT, (/ b_dimid, c_dimid, t_dimid /), f_varid, &
   &                     "1", "Fisher ratio", (/ s_grid%n_b, s_grid%n_c, n_chunk /))
-      call check( nf90_put_att(ncid, f_varid, "coordinates", "slowness px py") )
+      call check( nf90_put_att(ncid, f_varid, "coordinates", trim(f_coordinates)) )
+    endif
+
+    if (sponge%n_beams > 0) then
+      call def_variable(ncid, "Fisher_ratio_sponge", NF90_FLOAT, (/ t_dimid /), fs_varid, &
+  &                     "1", "maximum Fisher ratio of the sponge beams, outside the slowness grid")
+      call check( nf90_put_att(ncid, NF90_GLOBAL, "sponge_maximum_slowness_s_per_m", maxval(sponge%px)) )
+      call check( nf90_put_att(ncid, NF90_GLOBAL, "sponge_number_of_beams", sponge%n_beams) )
     endif
 
     if (write_pxpy) then
@@ -391,11 +466,22 @@
 
     call check( nf90_enddef(ncid) )
 
-    call check( nf90_put_var(ncid, b_varid,  s_grid%bearing) )
-    call check( nf90_put_var(ncid, c_varid,  s_grid%trcvel) )
-    call check( nf90_put_var(ncid, s_varid,  1.d0/s_grid%trcvel) )
-    call check( nf90_put_var(ncid, px_varid, reshape(s_grid%px, (/ s_grid%n_b, s_grid%n_c /))) )
-    call check( nf90_put_var(ncid, py_varid, reshape(s_grid%py, (/ s_grid%n_b, s_grid%n_c /))) )
+    if (is_square(s_grid)) then
+      allocate(bearing(s_grid%n_b,s_grid%n_c), trcvel(s_grid%n_b,s_grid%n_c))
+      do k=1,s_grid%n_beams
+        call beam_direction(s_grid,k,bearing(s_grid%bi(k),s_grid%ci(k)),trcvel(s_grid%bi(k),s_grid%ci(k)))
+      end do
+      call check( nf90_put_var(ncid, b_varid,  s_grid%px_axis) )
+      call check( nf90_put_var(ncid, c_varid,  s_grid%py_axis) )
+      call check( nf90_put_var(ncid, px_varid, bearing) )
+      call check( nf90_put_var(ncid, py_varid, trcvel) )
+    else
+      call check( nf90_put_var(ncid, b_varid,  s_grid%bearing) )
+      call check( nf90_put_var(ncid, c_varid,  s_grid%trcvel) )
+      call check( nf90_put_var(ncid, s_varid,  1.d0/s_grid%trcvel) )
+      call check( nf90_put_var(ncid, px_varid, reshape(s_grid%px, (/ s_grid%n_b, s_grid%n_c /))) )
+      call check( nf90_put_var(ncid, py_varid, reshape(s_grid%py, (/ s_grid%n_b, s_grid%n_c /))) )
+    endif
     if (write_pxpy) then
       call check( nf90_put_var(ncid, pxg_varid, px_grid) )
       call check( nf90_put_var(ncid, pyg_varid, py_grid) )
@@ -412,6 +498,11 @@
 
      call check( nf90_put_var(ncid, fb_varid, maxval(resultsCDF(:,:,1:n_win), dim=2), start=(/ 1, bin_1 /)) )
      call check( nf90_put_var(ncid, fc_varid, maxval(resultsCDF(:,:,1:n_win), dim=1), start=(/ 1, bin_1 /)) )
+
+     if (sponge%n_beams > 0) then
+       call beamgrid_windows(bin_1,n_win,binsize,hop,header%srate,sponge,n_instr,r,x,cum_sq,sponge_win)
+       call check( nf90_put_var(ncid, fs_varid, maxval(sponge_win(:,1:n_win), dim=1), start=(/ bin_1 /)) )
+     endif
 
      if (s_grid%max_all .eq. 'all') then
        call check( nf90_put_var(ncid, f_varid, resultsCDF(:,:,1:n_win), start=(/ 1, 1, bin_1 /)) )
@@ -456,8 +547,7 @@
     call check( nf90_put_var(ncid, t_varid, time) )
     call check( nf90_close(ncid) )
 
-    deallocate(s_grid%bearing)
-    deallocate(s_grid%trcvel)
+    if (.not. is_square(s_grid)) deallocate(s_grid%bearing, s_grid%trcvel)
     deallocate(s_grid%bi)
     deallocate(s_grid%ci)
     deallocate(s_grid%px)
