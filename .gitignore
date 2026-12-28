@@ -1,0 +1,26 @@
+# Ignore pixi local files
+.pixi
+.ipynb_checkpoints
+
+**/__pycache__
+**/.DS_Store
+
+.env
+.vscode
+
+# configure / make outputs
+Makefile
+Makefile.tmp
+config.log
+*.o
+*.mod
+# executables
+tfreqfisher
+freqfisher
+timefisher
+timefisherCDF
+tdoa
+tdoa_test
+ccts
+felix
+felix_test

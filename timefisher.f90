@@ -11,8 +11,9 @@
 
   contains 
 
-  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,s_grid,r,file_format,timeseries)
-    integer i, n_instr, eof, overlap, iargc
+  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,s_grid,r,file_format,timeseries,write_beam)
+    integer i, n_instr, overlap, iargc, n_args
+    logical write_beam
     double precision tbinsize
     character(40), allocatable, dimension (:) :: timeseries
     character(40) coordinates, file_format, dummy
@@ -21,13 +22,22 @@
     type(Slowness) :: s_grid
 
     call getarg(1, dummy)
-    read(dummy,*,IOSTAT=eof) coordinates
-    if (eof < 0) then
+    coordinates = dummy
+    if (len_trim(coordinates) == 0) then
       call printUsage()
     endif
     call get_coordinates(coordinates,n_instr,r)
 
-    if (iargc() .ne. 12 + n_instr) then
+    ! Optional last argument
+    n_args     = iargc()
+    write_beam = .true.
+    call getarg(n_args, dummy)
+    if (dummy == '--no-bestbeam') then
+      write_beam = .false.
+      n_args     = n_args - 1
+    endif
+
+    if (n_args .ne. 12 + n_instr) then
       deallocate(r)
       deallocate(timeseries)
       call printUsage()
@@ -84,12 +94,14 @@
     write(6,*) 'timefisher <coordinate file> <binsize> <overlap>'
     write(6,*) '                  <th_min> <th_max> <dth> <c_min> <c_max> <dc>'
     write(6,*) '                  <tele|local> <max|all> <ascii|sac> <input ASCII/SAC>'
+    write(6,*) '                  [--no-bestbeam]'
     write(6,*) ' '
     write(6,*) ' '
     write(6,*) ' - Order of coordinates must match the order of input files'
     write(6,*) ' - Sample rate must be provided in the input file'
     write(6,*) ' - max  | all   : toggle between printing full grid or just Fisher maximum'
     write(6,*) ' - tele | local : toggle between far or near-field grid'
+    write(6,*) ' - --no-bestbeam: do not write bestbeam.sac (last argument, optional)'
     write(6,*) ' '
     write(6,*) 'Example: '
     write(6,*) '-------- '
@@ -117,7 +129,7 @@
     write(6,*) '  11. Frequency bandwidth  [Hz]'
     write(6,*) '  12. RMS frequency        [Hz]'
     write(6,*) ' '
-    write(6,*) ' Bestbeam output is written out as SAC file <bestbeam.sac>'
+    write(6,*) ' Bestbeam output is written out as SAC file <bestbeam.sac> (max only)'
     write(6,*) '________________________________________________________________________'
     write(6,*) ' '
     call exit(0)
@@ -139,19 +151,21 @@
     type(Frequency) :: freq
     type(WFHeader) :: header
 
+    integer   bin_1, n_win, max_win, lag_min, lag_max, pad, w, first_bin, last_bin, beam_bin
     double precision, allocatable, dimension(:) :: results
-    double precision, allocatable, dimension(:,:) :: r, counts, bestbeam
+    double precision, allocatable, dimension(:,:) :: r, counts, bestbeam, cum_sq, results_win, segment
+    real(bk), allocatable, dimension(:,:) :: x
     character(40), allocatable, dimension (:) :: timeseries
-    character(40) file_format, fid_beam, statistic
+    character(40) file_format, fid_beam
+    logical write_beam
 
-    statistic = 'fisher'
     alloc_instr = 50
     alloc_samples = 2*24*3600*250
 
     allocate(timeseries(alloc_instr))
     allocate(r(alloc_instr,5))
 
-    call get_cmd_parameters(n_instr,tbinsize,overlap,s_grid,r,file_format,timeseries)
+    call get_cmd_parameters(n_instr,tbinsize,overlap,s_grid,r,file_format,timeseries,write_beam)
     call span_slowness_grid(s_grid)
 
     allocate(counts(alloc_samples,n_instr))
@@ -187,27 +201,59 @@
     fid_beam = 'bestbeam.sac'
     
     binsize = nint(tbinsize*header%srate)
-    overlap = binsize - binsize*overlap/100.
-    n_bins = (binsize/overlap)*(header%n_samples/binsize)
+    overlap = max(1, int(binsize - binsize*overlap/100.))
 
-    do bin = 2, n_bins - 1
+    ! Use all windows that are within the record. In the first and last ones, the
+    ! delayed segments of some sensors can extend beyond it; zeros are used there.
+    first_bin = 1
+    last_bin  = 0
+    if (header%n_samples >= binsize) last_bin = (header%n_samples - binsize)/overlap + 1
+    n_bins = last_bin
+
+    if (n_bins < 1) then
+      write(6,*) ''
+      write(6,*) 'ERROR: Record is shorter than the time bin. Exiting ...'
+      write(6,*) ''
+      call exit(1)
+    endif
+
+    call sample_lag_range(s_grid,n_instr,r,header%srate,lag_min,lag_max)
+    pad = max(lag_max,-lag_min)
+    write(6,*) ''
+    write(6,'(a32,f8.2,a)') ' Largest sensor delay : ', pad/header%srate, &
+  &   ' s (windows this close to either end of the record can use zeros)'
+
+    call pad_timeseries(counts,header%n_samples,n_instr,pad,x,cum_sq)
+
+    ! Windows handled per call; caps results_win at roughly 256 MB
+    max_win = max(1, min(n_bins, 32000000/s_grid%n_beams))
+    allocate(results_win(s_grid%n_beams,max_win))
+
+    do bin_1 = first_bin, last_bin, max_win
+     n_win = min(max_win, last_bin - bin_1 + 1)
+     call beamgrid_windows(bin_1,n_win,binsize,overlap,header%srate,s_grid,n_instr,r,x,cum_sq,results_win)
+
+     do w = 1, n_win
+      bin           = bin_1 + w - 1
       start_sample  = (bin-1)*overlap+1
       end_sample    = start_sample + (binsize-1)
-      time          = header%tzero + ((start_sample + end_sample-1) / 2.0 ) / header%srate
+      time          = header%tzero + ((start_sample + end_sample-1) / 2.d0 ) / header%srate
 
-      call beamgrid(statistic,start_sample,header%srate,binsize,s_grid,n_instr,r,counts,results)
+      results       = results_win(:,w)
 
       if (s_grid%max_all .eq. 'max') then
        call beamgrid_maximum(results,k)
        px = s_grid%px(k)
        py = s_grid%py(k)
 
-       call get_bestbeam(bin,start_sample,header,counts,binsize,n_instr,overlap,r,px,py,bestbeam,prms,p2p,freq)
+       ! get_bestbeam stores every (binsize/overlap)-th window; also store the
+       ! first and last one, so that the best beam covers all windows
+       beam_bin = bin
+       if (bin == first_bin .or. bin == last_bin) beam_bin = 0
+       call padded_segment(x,start_sample,binsize,n_instr,pad,segment)
+       call get_bestbeam(beam_bin,start_sample,header,segment,binsize,n_instr,overlap,r,px,py,bestbeam,prms,p2p,freq)
 
-       if ((s_grid%bi(k) /= 1) .and. &
-       &   (s_grid%bi(k) /= s_grid%bi(size(s_grid%bi))) .and. &
-       &   (s_grid%ci(k) /= 1) .and. &
-       &   (s_grid%ci(k) /= s_grid%ci(size(s_grid%ci)))) then
+       if (.not. on_grid_edge(s_grid,k)) then
         write (30,98) time, results(k), s_grid%bearing(s_grid%bi(k)), &
   &                  s_grid%trcvel(s_grid%ci(k)), px, py, prms, p2p, &
   &                  n_instr, freq%center, freq%bandwith, freq%rms
@@ -222,10 +268,11 @@
        end do
        write (30,*) ''
       endif
-    
+
+     end do
     end do
 
-    if (s_grid%max_all .eq. 'max') then
+    if (s_grid%max_all .eq. 'max' .and. write_beam) then
      call write_sac(fid_beam,header,bestbeam)
     endif
 
@@ -242,6 +289,9 @@
     deallocate(counts)
     deallocate(bestbeam)
     deallocate(results)
+    deallocate(results_win)
+    deallocate(x)
+    deallocate(cum_sq)
     deallocate(timeseries)
 
   end program timefisher

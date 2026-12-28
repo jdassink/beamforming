@@ -119,6 +119,8 @@ def array_processing(st, proc, verbose):
         f'{proc.theta[0]} {proc.theta[1]} {proc.theta[2]} ' \
         f'{proc.c_trace[0]} {proc.c_trace[1]} {proc.c_trace[2]} ' \
         f'{proc.grid_type} {proc.grid_return} sac {data_files}'
+        if not proc.bestbeam:
+            cmd += ' --no-bestbeam'
 
     elif proc.method == 'timefisherCDF':
         print (' - Time-domain Fisher analysis...')
@@ -321,6 +323,10 @@ def process_cli(argv):
         )
     parser.add_argument('--normalize', default=False, 
                         action=argparse.BooleanOptionalAction)
+
+    parser.add_argument('--bestbeam', default=True,
+                        action=argparse.BooleanOptionalAction,
+                        help='Write the best beam as SAC file (timefisher only)')
 
     parser.add_argument('-v', dest='verbose', action='store_true')
     args = parser.parse_args()
