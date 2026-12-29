@@ -221,6 +221,49 @@
     endif
   end subroutine
 
+  subroutine span_grids(s_grid,sponge_factor,sponge_n,sponge)
+    ! The slowness grid of interest and, if sponge_factor > 0, the sponge around it
+    type(Slowness), intent(inout) :: s_grid
+    double precision, intent(in)  :: sponge_factor
+    integer, intent(in) :: sponge_n
+    type(Slowness), intent(out) :: sponge
+
+    if (is_square(s_grid)) then
+      call span_square_grid(s_grid)
+    else
+      call span_slowness_grid(s_grid)
+    endif
+
+    sponge%n_beams = 0
+    if (sponge_factor > 0.) then
+      if (is_square(s_grid)) then
+        write(6,*) 'NOTE: --sponge is not used with the square grid'
+      else
+        call span_sponge_grid(s_grid,sponge_factor,sponge_n,sponge)
+      endif
+    endif
+  end subroutine
+
+
+  subroutine print_grid(s_grid)
+    type(Slowness), intent(in) :: s_grid
+
+    if (is_square(s_grid)) then
+      write(6,'(a32,2(f9.6,a))') ' Slowness resolution : ', s_grid%dth, ' (px)  ', s_grid%dc, ' (py) s/m'
+      write(6,'(a32,2(a,f9.6,a,f9.6),a)') ' Slowness domain : ', '[ ', s_grid%bearing_min, ' - ', &
+  &     s_grid%bearing_max, ' ] x [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] s/m'
+      write(6,*) ''
+    else
+      write(6,'(a32,f5.1,a4)') ' Trace velocity resolution : ', s_grid%dc, ' m/s'
+      write(6,'(a32,f5.1,a4)') ' Bearing resolution : ', s_grid%dth, ' deg'
+      write(6,*) ''
+
+      write(6,'(a32,f8.2,a3,f8.2,a6)') ' Trace velocity domain : [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] m/s'
+      write(6,'(a32,f8.2,a3,f8.2,a6)') ' Bearing domain : [ ', s_grid%bearing_min, ' - ', s_grid%bearing_max, ' ] deg'
+      write(6,*) ''
+    endif
+  end subroutine
+
   subroutine s_grid_1d_to_2d_index(k,width_grid,bi,ci)
    integer k, bi, ci, width_grid
 
@@ -384,14 +427,36 @@
   end function
 
 
+  subroutine get_windows(tbinsize,overlap,header,binsize,hop,n_bins)
+    ! Window length and step in samples, and the number of windows
+    !
+    ! All windows that are within the record are used: window bin starts at
+    ! sample (bin-1)*hop+1, for bin = 1 .. n_bins.
+    double precision, intent(in) :: tbinsize       ! window length [s]
+    integer, intent(in)  :: overlap                ! overlap [%]
+    type(WFHeader), intent(in) :: header
+    integer, intent(out) :: binsize, hop, n_bins
+
+    binsize = nint(tbinsize*header%srate)
+    hop     = max(1, int(binsize - binsize*overlap/100.))
+    n_bins  = 0
+    if (header%n_samples >= binsize) n_bins = (header%n_samples - binsize)/hop + 1
+
+    if (n_bins < 1) then
+      write(6,*) ''
+      write(6,*) 'ERROR: Record is shorter than the time bin. Exiting ...'
+      write(6,*) ''
+      call exit(1)
+    endif
+  end subroutine
+
+
   subroutine prepare_windows(tbinsize,overlap,header,s_grid,n_instr,r,counts, &
   &                          binsize,hop,n_bins,max_win,pad,x,cum_sq,sponge)
     ! Windowing and padded data for beamgrid_windows
     !
-    ! All windows that are within the record are used: window bin starts at
-    ! sample (bin-1)*hop+1, for bin = 1 .. n_bins. In the first and last ones, the
-    ! delayed segments of some sensors can extend beyond the record; zeros are
-    ! used there.
+    ! In the first and last windows, the delayed segments of some sensors can
+    ! extend beyond the record; zeros are used there.
     double precision, intent(in) :: tbinsize       ! window length [s]
     integer, intent(in)  :: overlap                ! overlap [%]
     integer, intent(in)  :: n_instr
@@ -407,17 +472,7 @@
     type(Slowness), optional :: sponge             ! has larger delays than s_grid
     integer lag_min, lag_max
 
-    binsize = nint(tbinsize*header%srate)
-    hop     = max(1, int(binsize - binsize*overlap/100.))
-    n_bins  = 0
-    if (header%n_samples >= binsize) n_bins = (header%n_samples - binsize)/hop + 1
-
-    if (n_bins < 1) then
-      write(6,*) ''
-      write(6,*) 'ERROR: Record is shorter than the time bin. Exiting ...'
-      write(6,*) ''
-      call exit(1)
-    endif
+    call get_windows(tbinsize,overlap,header,binsize,hop,n_bins)
 
     ! Caps the array with results at roughly 256 MB
     max_win = max(1, min(n_bins, 32000000/s_grid%n_beams))
@@ -602,6 +657,30 @@
   end subroutine
 
 
+  subroutine beam_segment(counts,n_samples,start_sample,binsize,n_instr,srate,r,px,py,segment)
+    ! Copy of the samples that one beam needs for one window, with the sample
+    ! numbers of the record as index. Samples outside the record are zero. For use
+    ! in compute_f_ratio and get_bestbeam, if px and py can have any value.
+    integer, intent(in) :: n_samples, start_sample, binsize, n_instr
+    double precision, intent(in) :: srate, px, py
+    double precision, allocatable, dimension(:,:) :: counts, r, segment
+    integer c, pad, first, last
+
+    pad = 0
+    do c=1,n_instr
+      pad = max(pad, abs(nint(srate*(px*r(c,1) + py*r(c,2)))))
+    end do
+    first = start_sample - pad
+    last  = start_sample + binsize - 1 + pad
+    if (allocated(segment)) deallocate(segment)
+    allocate(segment(first:last,n_instr))
+    segment = 0.
+    first = max(first,1)
+    last  = min(last,n_samples)
+    segment(first:last,:) = counts(first:last,1:n_instr)
+  end subroutine
+
+
   subroutine compute_f_ratio(start_sample,binsize,n_instr,srate,counts,r,px,py,f_ratio)
     integer start_sample, binsize, c, ss_c, es_c, n_instr
     double precision f_dof, term_1, term_2, term_3, term_4, f_ratio, srate, px, py
@@ -710,36 +789,31 @@
 
 
   subroutine get_cc_traces(counts_bin,binsize,fbinsize,zpd,srate,n_instr,cc_traces)
-   integer i, j, n_instr, n_pairs, binsize, fbinsize, zpd
-   integer, parameter :: ndim = 1
-   double precision c_max, srate, t_max
-   double precision, allocatable, dimension (:)   :: tau, c_wrap
-   double precision, allocatable, dimension (:,:) :: counts_bin, s1, s2
-   double precision, allocatable, dimension (:,:) :: cc_traces
+   integer i, j, n_instr, n_pairs, binsize, fbinsize, zpd, lag_max
+   double precision c_max, srate, energy(n_instr)
+   double precision, allocatable, dimension (:,:) :: counts_bin, cc_traces
+   double complex, allocatable, dimension (:,:)   :: spectra
+   type(CrossCorrelator) :: cc
 
-   allocate(s1(binsize,ndim))
-   allocate(s2(binsize,ndim))
-   allocate(tau(fbinsize))
-   allocate(c_wrap(fbinsize))
+   allocate(spectra(binsize/2+1,n_instr))
+   call xcorr_create(binsize,fbinsize,cc)
 
+   do i = 1,n_instr
+    call xcorr_spectrum(cc,counts_bin(:,i),spectra(:,i),energy(i))
+   end do
+
+   cc_traces = 0.0
    n_pairs = 0
    do i = 1,n_instr
     do j = i+1,n_instr
      n_pairs = n_pairs + 1
-     s1(1:binsize,ndim) = counts_bin(1:binsize,i)
-     s2(1:binsize,ndim) = counts_bin(1:binsize,j)
-
-     call xcorr(s1,s2,ndim,binsize,fbinsize,srate,tau,c_wrap,t_max,c_max)
-     cc_traces(1:fbinsize+2*zpd,n_pairs) = 0.0
-     cc_traces(zpd+1:zpd+fbinsize,n_pairs) = c_wrap(:)
+     call xcorr_spectra(cc,spectra(:,i),spectra(:,j),energy(i),energy(j), &
+  &                     cc_traces(zpd+1:zpd+fbinsize,n_pairs),lag_max,c_max)
     end do 
    end do
 
-   deallocate(s1)
-   deallocate(s2)
-   deallocate(tau)
-   deallocate(c_wrap)
-
+   call xcorr_destroy(cc)
+   deallocate(spectra)
   end subroutine
 
   end module

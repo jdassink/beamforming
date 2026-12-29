@@ -76,6 +76,13 @@ def array_processing(st, proc, verbose):
     data_files = export_datafiles(st)
     data_files = " ".join(data_files)
 
+    beam_options = '' if proc.bestbeam else ' --no-bestbeam'
+    sponge_options = ''
+    if proc.sponge:
+        sponge_options += f' --sponge={proc.sponge}'
+    if proc.sponge_n:
+        sponge_options += f' --sponge-n={proc.sponge_n}'
+
     if proc.method == 'ccts':
         print (' - Cross-correlation Trace Stacking (CCTS) analysis...')
         oversampling = 1
@@ -84,6 +91,7 @@ def array_processing(st, proc, verbose):
         f'{proc.theta[0]} {proc.theta[1]} {proc.theta[2]} ' \
         f'{proc.c_trace[0]} {proc.c_trace[1]} {proc.c_trace[2]} ' \
         f'{proc.grid_type} {proc.grid_return} sac {data_files}'
+        cmd += beam_options + sponge_options
 
     elif proc.method == 'freqfisher':
         print (' - FK Fisher analysis...')
@@ -100,6 +108,9 @@ def array_processing(st, proc, verbose):
         cmd  = f'{proc.method} {stationtable} ' \
         f'{proc.binsize} {proc.overlap} ' \
         f'{proc.tdoa_interpolation} sac {data_files}'
+        cmd += beam_options
+        if proc.robust:
+            cmd += ' --robust'
 
     elif proc.method == 'tfreqfisher':
         print (' - FK+ Fisher analysis...')
@@ -119,12 +130,7 @@ def array_processing(st, proc, verbose):
         f'{proc.theta[0]} {proc.theta[1]} {proc.theta[2]} ' \
         f'{proc.c_trace[0]} {proc.c_trace[1]} {proc.c_trace[2]} ' \
         f'{proc.grid_type} {proc.grid_return} sac {data_files}'
-        if not proc.bestbeam:
-            cmd += ' --no-bestbeam'
-        if proc.sponge:
-            cmd += f' --sponge={proc.sponge}'
-        if proc.sponge_n:
-            cmd += f' --sponge-n={proc.sponge_n}'
+        cmd += beam_options + sponge_options
 
     elif proc.method == 'timefisherCDF':
         print (' - Time-domain Fisher analysis...')
@@ -303,7 +309,7 @@ def process_cli(argv):
         )
     parser.add_argument('-gt', '--grid_type',
         nargs='?', type=str, choices=['tele','local','square'],
-        help='square (timefisher and timefisherCDF): give px_min/px_max/dpx with '
+        help='square (timefisher, timefisherCDF and ccts): give px_min/px_max/dpx with '
              '-th= and py_min/py_max/dpy with -ct=, in s/m'
         )
     parser.add_argument('-gr', '--grid_return',
@@ -332,13 +338,17 @@ def process_cli(argv):
 
     parser.add_argument('--bestbeam', default=True,
                         action=argparse.BooleanOptionalAction,
-                        help='Write the best beam as SAC file (timefisher only)')
+                        help='Write the best beam as SAC file (timefisher, ccts and tdoa)')
 
     parser.add_argument('--sponge', type=float, metavar='X',
                         help='Add beams around the slowness grid, up to X times '
-                             'its largest slowness (timefisher only)')
+                             'its largest slowness (timefisher and ccts)')
     parser.add_argument('--sponge-n', type=int, metavar='N',
                         help='Number of sponge beams along px and py')
+
+    parser.add_argument('--robust', action='store_true',
+                        help='Leave out sensor pairs with a time lag that does not '
+                             'fit a plane wave (tdoa only)')
 
     parser.add_argument('-v', dest='verbose', action='store_true')
     args = parser.parse_args()

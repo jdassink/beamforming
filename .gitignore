@@ -4,6 +4,11 @@
 
 **/__pycache__
 **/.DS_Store
+**/*.SAC
+**/*.sac
+**/*.dat
+**/*.nc
+**/*I48*
 
 .env
 .vscode
