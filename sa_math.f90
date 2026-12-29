@@ -15,11 +15,8 @@
    integer ip, iq, i, j
    integer N,NROT
    real*8  A(1:N,1:N),D(1:N),V(1:N,1:N)
-   real*8, pointer :: B(:), Z(:)
+   real*8  B(1:N), Z(1:N)
    real*8  c,g,h,s,sm,t,tau,theta,tresh
-
-   allocate(B(100))
-   allocate(Z(100))
 
   do ip=1, N    !initialize V to identity matrix
     do iq=1, N

@@ -11,6 +11,14 @@
   double precision f_min, f_max, f_step, average
   integer smoother
   end type
+
+  ! FFTW plans and work arrays for cross-correlations. Each thread needs its own.
+  type :: CrossCorrelator
+  integer n_samples, n_lags
+  integer*8 plan, iplan
+  double precision, allocatable, dimension(:) :: s, c_t
+  double complex, allocatable, dimension(:)   :: s_fft, c_fft
+  end type
   
   contains
 
@@ -98,86 +106,121 @@
   end subroutine
 
 
+  subroutine xcorr_create(n_samples,n_lags,cc)
+    ! Prepare cross-correlations of signals with n_samples samples. If n_lags is
+    ! larger than n_samples, the cross-correlation function is upsampled.
+    ! FFTW can execute plans in several threads at once, but not create them.
+    integer, intent(in) :: n_samples, n_lags
+    type(CrossCorrelator), intent(out) :: cc
+
+    cc%n_samples = n_samples
+    cc%n_lags    = n_lags
+    allocate(cc%s(n_samples))
+    allocate(cc%s_fft(n_samples/2+1))
+    allocate(cc%c_fft(n_lags/2+1))
+    allocate(cc%c_t(0:n_lags-1))
+    !$omp critical (fftw_planner)
+    call dfftw_plan_dft_r2c_1d(cc%plan,n_samples,cc%s,cc%s_fft,FFTW_ESTIMATE)
+    call dfftw_plan_dft_c2r_1d(cc%iplan,n_lags,cc%c_fft,cc%c_t,FFTW_ESTIMATE)
+    !$omp end critical (fftw_planner)
+  end subroutine
+
+  subroutine xcorr_destroy(cc)
+    type(CrossCorrelator), intent(inout) :: cc
+
+    !$omp critical (fftw_planner)
+    call dfftw_destroy_plan(cc%plan)
+    call dfftw_destroy_plan(cc%iplan)
+    !$omp end critical (fftw_planner)
+    deallocate(cc%s, cc%s_fft, cc%c_fft, cc%c_t)
+  end subroutine
+
+  subroutine xcorr_spectrum(cc,s,s_fft,energy)
+    ! Spectrum of a signal, and its auto-correlation at zero lag. The latter is
+    ! the sum over the power spectrum, in which all frequencies count twice,
+    ! except for zero and the Nyquist frequency.
+    type(CrossCorrelator), intent(inout) :: cc
+    double precision, intent(in)  :: s(cc%n_samples)
+    double complex, intent(out)   :: s_fft(cc%n_samples/2+1)
+    double precision, intent(out) :: energy
+    double precision weight
+    integer k, n_freq
+
+    cc%s = s
+    call dfftw_execute_dft_r2c(cc%plan,cc%s,cc%s_fft)
+    s_fft = cc%s_fft
+
+    n_freq = cc%n_samples/2 + 1
+    weight = 2.
+    if (cc%n_lags == cc%n_samples .and. mod(cc%n_samples,2) == 0) weight = 1.
+    energy = abs(s_fft(1))**2 + weight*abs(s_fft(n_freq))**2
+    do k=2,n_freq-1
+      energy = energy + 2.*abs(s_fft(k))**2
+    end do
+  end subroutine
+
+  subroutine xcorr_spectra(cc,s1_fft,s2_fft,energy_1,energy_2,c_wrap,lag_max,c_max)
+    ! Cross-correlation function of two signals, from their spectra
+    !
+    ! Zero lag is at c_wrap(n_lags/2+1). It is normalized so that the
+    ! auto-correlation at zero lag is unity. lag_max is the lag of the maximum, in
+    ! (upsampled) samples, and c_max its value.
+    type(CrossCorrelator), intent(inout) :: cc
+    double complex, intent(in)    :: s1_fft(cc%n_samples/2+1), s2_fft(cc%n_samples/2+1)
+    double precision, intent(in)  :: energy_1, energy_2
+    double precision, intent(out) :: c_wrap(cc%n_lags), c_max
+    integer, intent(out) :: lag_max
+    integer j, half, n_freq
+
+    c_wrap  = 0.
+    c_max   = 0.
+    lag_max = 0
+    if (.not. energy_1*energy_2 > 0.) return
+
+    ! Zeropadding in the frequency domain gives the upsampling
+    n_freq = cc%n_samples/2 + 1
+    cc%c_fft(1:n_freq)  = s1_fft*conjg(s2_fft)
+    cc%c_fft(n_freq+1:) = (0.d0,0.d0)
+    call dfftw_execute_dft_c2r(cc%iplan,cc%c_fft,cc%c_t)
+
+    ! Negative lags are in the second half of c_t
+    half = cc%n_lags/2
+    c_wrap(1:half)  = cc%c_t(cc%n_lags-half:)       / sqrt(energy_1*energy_2)
+    c_wrap(half+1:) = cc%c_t(0:cc%n_lags-half-1)    / sqrt(energy_1*energy_2)
+
+    do j=1,cc%n_lags
+      if (c_wrap(j) > c_max) then
+        c_max   = c_wrap(j)
+        lag_max = j - half - 1
+      endif
+    end do
+  end subroutine
+
   subroutine xcorr(s1,s2,ndim,size,fft_size,srate,tau,c_wrap,t_max,c_max)
-   integer i, j, size, fft_size, fft_real, ndim
-   double precision c_max, t_max, srate
-   
-   double precision, allocatable, dimension(:)   :: tau, c_wrap
-   double precision, allocatable, dimension(:,:) :: s1, s2, c_t, b_t, a_t 
-   double complex  , allocatable, dimension(:,:) :: a, b, c, s1_fft, s2_fft
+    ! Cross-correlation function of two signals. For many pairs of the same
+    ! signals, it is faster to call xcorr_spectrum once for each signal, and
+    ! xcorr_spectra for each pair.
+    integer j, size, fft_size, ndim, lag_max
+    double precision c_max, t_max, srate, energy_1, energy_2
+    double precision, allocatable, dimension(:)   :: tau, c_wrap
+    double precision, allocatable, dimension(:,:) :: s1, s2
+    double complex, allocatable, dimension(:)     :: s1_fft, s2_fft
+    type(CrossCorrelator) :: cc
 
-   allocate(s1_fft(size,ndim))
-   allocate(s2_fft(size,ndim))
-   allocate(a(fft_size,ndim))
-   allocate(b(fft_size,ndim))
-   allocate(c(fft_size,ndim))
-   allocate(a_t(fft_size,ndim))
-   allocate(b_t(fft_size,ndim))
-   allocate(c_t(fft_size,ndim))
+    allocate(s1_fft(size/2+1))
+    allocate(s2_fft(size/2+1))
+    call xcorr_create(size,fft_size,cc)
+    call xcorr_spectrum(cc,s1(:,ndim),s1_fft,energy_1)
+    call xcorr_spectrum(cc,s2(:,ndim),s2_fft,energy_2)
+    call xcorr_spectra(cc,s1_fft,s2_fft,energy_1,energy_2,c_wrap,lag_max,c_max)
+    call xcorr_destroy(cc)
 
-   call compute_dft_1d(ndim,size,s1,s1_fft)
-   call compute_dft_1d(ndim,size,s2,s2_fft)
-
-   ! The transformed array only has entries up to binsize_2+1
-   ! The other half, reserved for negative frequencies, is empty
-   ! as a real input signal is Fourier transformed
-
-   fft_real = size/2
-   do i=1,fft_real+1
-    c(i,ndim) = s1_fft(i,ndim) * conjg(s2_fft(i,ndim))/fft_real
-    a(i,ndim) = s1_fft(i,ndim) * conjg(s1_fft(i,ndim))/fft_real
-    b(i,ndim) = s2_fft(i,ndim) * conjg(s2_fft(i,ndim))/fft_real
-   end do
-
-   ! Optional zeropadding in frequency domain for upsampling
-   do i=fft_real+2,fft_size
-    c(i,ndim) = dcmplx(0.0,0.0)
-    a(i,ndim) = dcmplx(0.0,0.0)
-    b(i,ndim) = dcmplx(0.0,0.0)
-   end do
-  
-   c(1,ndim) = dcmplx(real(c(1,ndim)),real(c(fft_real+1,ndim)))
-   a(1,ndim) = dcmplx(real(a(1,ndim)),real(a(fft_real+1,ndim)))
-   b(1,ndim) = dcmplx(real(b(1,ndim)),real(b(fft_real+1,ndim)))
-
-   call compute_idft_1d(ndim,fft_size,a,a_t)
-   call compute_idft_1d(ndim,fft_size,b,b_t)
-   call compute_idft_1d(ndim,fft_size,c,c_t)
-
-   ! Re-arrange the tau and cross correlation coefficient matrix
-   ! so that the center is where zero is.
-   ! The cross-correlation function is normalized so that the
-   ! auto-correlation at zero-lag time is unity.
-   fft_real = fft_size/2
-   do i=1,fft_real
-    j         = i+fft_real
-    c_wrap(j) = c_t(i,ndim)/sqrt((a_t(1,ndim)*b_t(1,ndim)))
-    tau(j)    = (i-1)*1.0/srate
-   end do
-   do i=fft_real+1,fft_size
-    j         = i-fft_real
-    c_wrap(j) = c_t(i,ndim)/sqrt((a_t(1,ndim)*b_t(1,ndim)))
-    tau(j)    = (i-fft_size-1)*1.0/srate
-   end do
-
-   c_max  = 0.
-   t_max  = 0.
-   
-   do j=1,fft_size
-    if (c_wrap(j) > c_max) then
-      c_max = c_wrap(j)
-      t_max = tau(j)
-    endif
-   end do
-
-   deallocate(a)
-   deallocate(b)
-   deallocate(c)
-   deallocate(a_t)
-   deallocate(b_t)
-   deallocate(c_t)
-   deallocate(s1_fft)
-   deallocate(s2_fft)
+    do j=1,fft_size
+      tau(j) = (j - fft_size/2 - 1)/srate
+    end do
+    t_max = lag_max/srate
+    deallocate(s1_fft)
+    deallocate(s2_fft)
   end subroutine xcorr 
 
   subroutine window_data(n_instr,binsize,counts_bin)

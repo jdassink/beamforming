@@ -12,8 +12,11 @@
 
   contains 
 
-  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,s_grid,r,file_format,timeseries)
-    integer i, n_instr, eof, overlap, iargc, oversampling
+  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,s_grid,r,file_format,timeseries, &
+  &                            write_beam,sponge_factor,sponge_n)
+    integer i, n_instr, overlap, iargc, oversampling, n_args, sponge_n
+    logical write_beam
+    double precision sponge_factor
     double precision tbinsize
     character(40), allocatable, dimension (:) :: timeseries
     character(40) coordinates, file_format, dummy
@@ -22,13 +25,28 @@
     type(Slowness) :: s_grid
 
     call getarg(1, dummy)
-    read(dummy,*,IOSTAT=eof) coordinates
-    if (eof < 0) then
+    coordinates = dummy
+    if (len_trim(coordinates) == 0) then
       call printUsage()
     endif
     call get_coordinates(coordinates,n_instr,r)
 
-    if (iargc() .ne. 13 + n_instr) then
+    ! Optional last arguments
+    n_args        = iargc()
+    write_beam    = .true.
+    sponge_factor = 0.
+    sponge_n      = sponge_n_default
+    do while (n_args > 13)
+      call getarg(n_args, dummy)
+      if (dummy == '--no-bestbeam') then
+        write_beam = .false.
+      elseif (.not. sponge_option(dummy,sponge_factor,sponge_n)) then
+        exit
+      endif
+      n_args = n_args - 1
+    end do
+
+    if (n_args .ne. 13 + n_instr) then
       deallocate(r)
       deallocate(timeseries)
       call printUsage()
@@ -87,12 +105,23 @@
     write(6,*) '------'
     write(6,*) 'ccts <coordinate file> <binsize> <overlap> <oversampling>'
     write(6,*) '                  <th_min> <th_max> <dth> <c_min> <c_max> <dc>'
-    write(6,*) '                  <tele|local> <max|all> <ascii|sac> <files>'
+    write(6,*) '                  <tele|local|square> <max|all> <ascii|sac> <files>'
+    write(6,*) '                  [--no-bestbeam] [--sponge=<X>] [--sponge-n=<N>]'
     write(6,*) ' '
     write(6,*) ' - Order of coordinates must match the order of input files'
     write(6,*) ' - Sample rate must be provided in the input file'
     write(6,*) ' - max  | all   : toggle between printing full grid or just correlation maximum'
     write(6,*) ' - tele | local : toggle between far or near-field grid'
+    write(6,*) ' - square       : regular grid in horizontal slowness. The grid parameters are then'
+    write(6,*) '                  <px_min> <px_max> <dpx> <py_min> <py_max> <dpy> in s/m. --sponge is not used.'
+    write(6,*) ' - Options, after the input files:'
+    write(6,*) '     --no-bestbeam  : do not write bestbeam.sac'
+    write(6,*) '     --sponge=<X>   : add beams around the grid, up to X times its largest slowness'
+    write(6,*) '                      (X > 1; only used with max).'
+    write(6,*) '                      A maximum on the edge of the grid is then valid, unless one of'
+    write(6,*) '                      these beams has a higher maximum. Without sponge, windows with'
+    write(6,*) '                      the maximum on the edge of the grid are not written.'
+    write(6,'(a,i0,a)') '      --sponge-n=<N> : number of these beams along px and py (default ', sponge_n_default, ')'
     write(6,*) ' '
     write(6,*) 'Example: '
     write(6,*) '-------- '
@@ -124,7 +153,7 @@
     write(6,*) '  12. RMS frequency        [Hz]'
     write(6,*) '  13. Fisher-ratio (waveform data)'
     write(6,*) ' '
-    write(6,*) ' Bestbeam output is written out as SAC file <bestbeam.sac>'
+    write(6,*) ' Bestbeam output is written out as SAC file <bestbeam.sac> (max only)'
     write(6,*) '________________________________________________________________________'
     write(6,*) ' '
     call exit(0)
@@ -142,14 +171,17 @@
     integer   k, n_instr, alloc_samples, alloc_instr
     integer   bin, n_bins, overlap, start_sample, end_sample
     integer   binsize, fbinsize, i, n_pairs, oversampling, zpd
+    integer   hop, beam_bin, lag_min, lag_max, sponge_n
+    logical   write_beam, valid
+    double precision sponge_factor
     double precision tbinsize, fisher, mccm, px, py, bearing, trcvel, prms, p2p, time, fsrate
 
-    type(Slowness) :: s_grid
+    type(Slowness) :: s_grid, sponge
     type(Frequency) :: freq
     type(WFHeader) :: header
 
-    double precision, allocatable, dimension(:) :: results
-    double precision, allocatable, dimension(:,:) :: r, counts, counts_bin, bestbeam
+    double precision, allocatable, dimension(:) :: results, sponge_results
+    double precision, allocatable, dimension(:,:) :: r, counts, counts_bin, bestbeam, segment
     double precision, allocatable, dimension(:,:) :: coarray, cc_traces
     character(40), allocatable, dimension (:) :: timeseries
     character(40) file_format, fid_beam, statistic
@@ -161,12 +193,15 @@
     allocate(timeseries(alloc_instr))
     allocate(r(alloc_instr,5))
 
-    call get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,s_grid,r,file_format,timeseries)
-    call span_slowness_grid(s_grid)
+    call get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,s_grid,r,file_format,timeseries, &
+  &                         write_beam,sponge_factor,sponge_n)
+    if (s_grid%max_all /= 'max') sponge_factor = 0.
+    call span_grids(s_grid,sponge_factor,sponge_n,sponge)
 
     allocate(counts(alloc_samples,n_instr))
     allocate(bestbeam(alloc_samples,1))
     allocate(results(s_grid%n_beams))
+    if (sponge%n_beams > 0) allocate(sponge_results(sponge%n_beams))
 
     write(6,*) ' '
     write(6,*) ' '
@@ -174,7 +209,7 @@
     write(6,*) '----------------------------------'
     call get_timeseries(n_instr,file_format,timeseries,alloc_samples,header,counts)
 
-    binsize = nint(tbinsize*header%srate)
+    call get_windows(tbinsize,overlap,header,binsize,hop,n_bins)
     !fbinsize = 2**(nint(log10(1.0*oversampling*binsize)/log10(2.)))
     fbinsize = oversampling*binsize
 
@@ -183,17 +218,19 @@
     endif
     fsrate = (1.0*fbinsize/binsize)*header%srate
 
-    ! Add 10% zeropadding to accomodate beamforming of the cross-correlation traces
-    zpd = fbinsize/10
-
     n_pairs = 0
     do i=n_instr-1,1,-1
      n_pairs = n_pairs + i
     end do
 
-    allocate(counts_bin(binsize,n_instr))
-    allocate(cc_traces(fbinsize+2*zpd,n_pairs))
     allocate(coarray(n_pairs,2))
+    call get_co_array(r,n_instr,coarray)
+
+    ! Zeropadding to accomodate beamforming of the cross-correlation traces, for
+    ! the largest delay between two sensors
+    call sample_lag_range(s_grid,n_pairs,coarray,fsrate,lag_min,lag_max)
+    zpd = max(lag_max,-lag_min)
+
 
     write(6,*) ''
     write(6,*) ''
@@ -206,29 +243,33 @@
     write(6,'(a32,f8.2,a4)') ' Time bin overlap     : ', overlap/100.*tbinsize, ' s'
     write(6,'(a32,f8.2,a4)') ' Interpolation factor : ', 1.0*fbinsize/binsize, ' x'
     write(6,'(a32,f8.2,a4)') ' Processing sampling  : ', fsrate, ' Hz'
+    write(6,'(a32,f8.2,a4)') ' Largest pair delay   : ', zpd/fsrate, ' s'
+    if (zpd > fbinsize/2) then
+      write(6,*) ''
+      write(6,*) 'WARNING: The time bin is shorter than twice the largest delay between two sensors.'
+      write(6,*) '         Use longer time bins to find arrivals with that delay.'
+    endif
 
     write(6,*) ''
-    write(6,'(a32,f5.1,a4)') ' Trace velocity resolution : ', s_grid%dc, ' m/s'
-    write(6,'(a32,f5.1,a4)') ' Bearing resolution : ', s_grid%dth, ' deg'
-    write(6,*) ''
-
-    write(6,'(a32,f8.2,a3,f8.2,a6)') ' Trace velocity domain : [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] m/s'
-    write(6,'(a32,f8.2,a3,f8.2,a6)') ' Bearing domain : [ ', s_grid%bearing_min, ' - ', s_grid%bearing_max, ' ] deg'
-    write(6,*) ''
+    call print_grid(s_grid)
     write(6,'(a32,a3)') ' Output type : ', s_grid%max_all
 
-    open (unit=30, file='ccts.dat')
+    if (sponge%n_beams > 0) then
+      write(6,'(a32,i8,a,f8.5,a)') ' Sponge beams : ', sponge%n_beams, ' up to ', maxval(sponge%px), ' s/m'
+      call sample_lag_range(sponge,n_pairs,coarray,fsrate,lag_min,lag_max)
+      zpd = max(zpd,lag_max,-lag_min)
+    endif
+
+    allocate(counts_bin(binsize,n_instr))
+    allocate(cc_traces(fbinsize+2*zpd,n_pairs))
+
+    open (unit=30, file='ccts.dat', status='replace')
     fid_beam = 'bestbeam.sac'
 
-    overlap = binsize - binsize*overlap/100.
-    n_bins = (binsize/overlap)*(header%n_samples/binsize)
-    
-    call get_co_array(r,n_instr,coarray)
-
-    do bin = 2, n_bins - 1
-      start_sample = (bin-1)*overlap+1
+    do bin = 1, n_bins
+      start_sample = (bin-1)*hop+1
       end_sample   = start_sample + (binsize-1)
-      time         = header%tzero + ((start_sample + end_sample-1) / 2.0 ) / header%srate
+      time         = header%tzero + ((start_sample + end_sample-1) / 2.d0 ) / header%srate
 
       counts_bin(1:binsize,1:n_instr) = counts(start_sample:end_sample,1:n_instr)
       call window_data(n_instr,binsize,counts_bin)
@@ -241,24 +282,46 @@
         px = s_grid%px(k)
         py = s_grid%py(k)
 
-        call compute_f_ratio(start_sample,binsize,n_instr,header%srate,counts,r,px,py,fisher)
-        call get_bestbeam(bin,start_sample,header,counts,binsize,n_instr,overlap,r,px,py,bestbeam,prms,p2p,freq)
+        call beam_segment(counts,header%n_samples,start_sample,binsize,n_instr,header%srate,r,px,py, &
+  &                    segment)
+        call compute_f_ratio(start_sample,binsize,n_instr,header%srate,segment,r,px,py,fisher)
+        ! get_bestbeam stores every (binsize/hop)-th window; also store the first
+        ! and last one, so that the best beam covers all windows
+        beam_bin = bin
+        if (bin == 1 .or. bin == n_bins) beam_bin = 0
+        call get_bestbeam(beam_bin,start_sample,header,segment,binsize,n_instr,hop,r,px,py,bestbeam,prms,p2p,freq)
 
-        write (30,98) time, results(k), s_grid%bearing(s_grid%bi(k)), s_grid%trcvel(s_grid%ci(k)), px, py,  &
+        ! Without sponge, a maximum on the edge of the grid can be the flank of one
+        ! outside it. The sponge beams tell if that is the case.
+        if (sponge%n_beams > 0) then
+         call beamgrid(statistic,zpd+1,fsrate,fbinsize,sponge,n_pairs,coarray,cc_traces,sponge_results)
+         valid = results(k) >= maxval(sponge_results)
+        else
+         valid = .not. on_grid_edge(s_grid,k)
+        endif
+
+        call beam_direction(s_grid,k,bearing,trcvel)
+        if (valid) write (30,98) time, results(k), bearing, trcvel, px, py,  &
   &                        prms, p2p, n_instr, freq%center, freq%bandwith, freq%rms, fisher
         98 format (f10.2, 1x, f10.2, 1x, f8.2, 1x, f8.2, 1x, e15.8, 1x, e15.8, 1x,   &
   &                        e15.8, 1x, e15.8, 1x, i2, 1x, f8.3, 1x, f8.3, 1x, f8.3, 1x, f10.2)
 
       elseif (s_grid%max_all == 'all') then
         do k=1,s_grid%n_beams
-          write (30,99) time, results(k), s_grid%bearing(s_grid%bi(k)), s_grid%trcvel(s_grid%ci(k)), n_instr
-          99 format (f10.2, 1x, f10.2, 1x, f8.2, 1x, f8.2, 1x, i2)
+          call beam_direction(s_grid,k,bearing,trcvel)
+          if (is_square(s_grid)) then
+            write (30,97) time, results(k), bearing, trcvel, s_grid%px(k), s_grid%py(k), n_instr
+            97 format (f10.2, 1x, f10.2, 1x, f8.2, 1x, f8.2, 1x, e15.8, 1x, e15.8, 1x, i2)
+          else
+            write (30,99) time, results(k), bearing, trcvel, n_instr
+            99 format (f10.2, 1x, f10.2, 1x, f8.2, 1x, f8.2, 1x, i2)
+          endif
         end do
         write (30,*) ''
       endif
     end do
 
-    if (s_grid%max_all == 'max') then
+    if (s_grid%max_all == 'max' .and. write_beam) then
      call write_sac(fid_beam,header,bestbeam)
     endif
 
@@ -268,8 +331,7 @@
     deallocate(timeseries)
     deallocate(counts)
     deallocate(coarray)
-    deallocate(s_grid%bearing)
-    deallocate(s_grid%trcvel)
+    if (.not. is_square(s_grid)) deallocate(s_grid%bearing, s_grid%trcvel)
     deallocate(s_grid%bi)
     deallocate(s_grid%ci)
     deallocate(cc_traces)

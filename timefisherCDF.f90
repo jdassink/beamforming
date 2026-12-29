@@ -288,18 +288,8 @@
 
     call get_cmd_parameters(n_instr,tbinsize,overlap,t0_epoch,s_grid,r,file_format,timeseries,write_beam,write_pxpy, &
   &                         sponge_factor,sponge_n)
-    if (is_square(s_grid)) then
-      call span_square_grid(s_grid)
-    else
-      call span_slowness_grid(s_grid)
-    endif
+    call span_grids(s_grid,sponge_factor,sponge_n,sponge)
     if (is_square(s_grid)) write_pxpy = .false.    ! is what the square grid already has
-    sponge%n_beams = 0
-    if (is_square(s_grid) .and. sponge_factor > 0.) then
-      write(6,*) 'NOTE: --sponge is not used with the square grid'
-      sponge_factor = 0.
-    endif
-    if (sponge_factor > 0.) call span_sponge_grid(s_grid,sponge_factor,sponge_n,sponge)
 
     allocate(counts(alloc_samples,n_instr))
     allocate(bestbeam(alloc_samples,1))
@@ -321,20 +311,7 @@
     write(6,'(a32,f8.2,a4)') ' Time bin length      : ', tbinsize, ' s'
     write(6,'(a32,f8.2,a4)') ' Time bin overlap     : ', overlap/100.*tbinsize, ' s'
     write(6,*) ''
-    if (is_square(s_grid)) then
-      write(6,'(a32,2(f9.6,a))') ' Slowness resolution : ', s_grid%dth, ' (px)  ', s_grid%dc, ' (py) s/m'
-      write(6,'(a32,2(a,f9.6,a,f9.6),a)') ' Slowness domain : ', '[ ', s_grid%bearing_min, ' - ', &
-  &     s_grid%bearing_max, ' ] x [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] s/m'
-      write(6,*) ''
-    else
-      write(6,'(a32,f5.1,a4)') ' Trace velocity resolution : ', s_grid%dc, ' m/s'
-      write(6,'(a32,f5.1,a4)') ' Bearing resolution : ', s_grid%dth, ' deg'
-      write(6,*) ''
-
-      write(6,'(a32,f8.2,a3,f8.2,a6)') ' Trace velocity domain : [ ', s_grid%trcvel_min, ' - ', s_grid%trcvel_max, ' ] m/s'
-      write(6,'(a32,f8.2,a3,f8.2,a6)') ' Bearing domain : [ ', s_grid%bearing_min, ' - ', s_grid%bearing_max, ' ] deg'
-      write(6,*) ''
-    endif
+    call print_grid(s_grid)
     write(6,'(a32,a3)') ' Output type : ', s_grid%max_all
 
     fid_beam = 'bestbeam.sac'

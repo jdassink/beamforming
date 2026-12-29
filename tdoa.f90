@@ -13,39 +13,37 @@
   module mod_tdoa
   use sa_array
   implicit none
-  
+
   contains 
 
-  subroutine get_timelags(counts_bin,binsize,fbinsize,srate,n_instr,dt,correlation)
-   integer i, j, n_instr, n_pairs, binsize, fbinsize, ndim
-   double precision c_max, srate, t_max
-   double precision, allocatable, dimension (:)   :: dt, correlation
-   double precision, allocatable, dimension (:)   :: tau, c_wrap
-   double precision, allocatable, dimension (:,:) :: counts_bin, s1, s2
+  subroutine get_timelags(counts_bin,binsize,fbinsize,srate,n_instr,cc,dt,correlation)
+   ! Time lag and value of the cross-correlation maximum for all sensor pairs
+   integer i, j, n_instr, n_pairs, binsize, fbinsize, lag_max
+   double precision c_max, srate, energy(n_instr)
+   double precision, allocatable, dimension (:)   :: dt, correlation, c_wrap
+   double precision, allocatable, dimension (:,:) :: counts_bin
+   double complex, allocatable, dimension (:,:)   :: spectra
+   type(CrossCorrelator) :: cc
 
-   ndim = 1
-   allocate(s1(binsize,ndim))
-   allocate(s2(binsize,ndim))
-   allocate(tau(fbinsize))
+   allocate(spectra(binsize/2+1,n_instr))
    allocate(c_wrap(fbinsize))
+
+   do i = 1,n_instr
+    call xcorr_spectrum(cc,counts_bin(:,i),spectra(:,i),energy(i))
+   end do
 
    n_pairs = 0
    do i = 1,n_instr
     do j = i+1,n_instr
-     s1(1:binsize,ndim) = counts_bin(1:binsize,i)
-     s2(1:binsize,ndim) = counts_bin(1:binsize,j)
+     call xcorr_spectra(cc,spectra(:,i),spectra(:,j),energy(i),energy(j),c_wrap,lag_max,c_max)
 
-     call xcorr(s1,s2,ndim,binsize,fbinsize,srate,tau,c_wrap,t_max,c_max)     
-     
      n_pairs = n_pairs + 1
-     dt(n_pairs) = -1.0*t_max
-     correlation(n_pairs)= c_max
-    end do 
+     dt(n_pairs) = -lag_max/srate
+     correlation(n_pairs) = c_max
+    end do
    end do
 
-   deallocate(s1)
-   deallocate(s2)
-   deallocate(tau)
+   deallocate(spectra)
    deallocate(c_wrap)
   end subroutine
 
@@ -83,6 +81,156 @@
    deallocate(XtTau) 
   end subroutine
   
+  subroutine select_pairs(n_pairs,coarray,dt,dt_min,use)
+   ! Select the sensor pairs with a time lag that fits a plane wave
+   !
+   ! A pair for which the wrong cross-correlation peak was picked has a time lag
+   ! that can be seconds off, and would dominate a least-squares fit. Least trimmed
+   ! squares (Rousseeuw, 1984) finds the slowness that fits the best half of the
+   ! pairs. All pairs that are close to that solution are then used.
+   integer, intent(in) :: n_pairs
+   double precision, intent(in) :: coarray(n_pairs,2), dt(n_pairs)
+   double precision, intent(in) :: dt_min         ! deviation that is always accepted [s]
+   logical, intent(out) :: use(n_pairs)
+
+   integer, parameter :: n_trials = 500, n_refine = 20
+   integer i, j, trial, half
+   integer*8 seed
+   double precision det, cost, best, px, py, px_, py_, limit, scale, a(2,2), b(2)
+   double precision res(n_pairs), work(n_pairs)
+
+   use = .true.
+   if (n_pairs < 6) return
+
+   ! Try the slowness that follows from two pairs, for many combinations. The
+   ! same combinations are used in all windows, so that results are reproducible.
+   half = n_pairs/2 + 1
+   best = huge(best)
+   px   = 0.
+   py   = 0.
+   seed = 1
+   do trial=1,n_trials
+    i = next_random(n_pairs)
+    j = next_random(n_pairs)
+    det = coarray(i,1)*coarray(j,2) - coarray(j,1)*coarray(i,2)
+    ! skip baselines that are nearly parallel
+    if (abs(det) <= 0.2*sqrt(sum(coarray(i,:)**2)*sum(coarray(j,:)**2))) cycle
+    px_ = (dt(i)*coarray(j,2) - dt(j)*coarray(i,2))/det
+    py_ = (dt(j)*coarray(i,1) - dt(i)*coarray(j,1))/det
+    res = (dt - coarray(:,1)*px_ - coarray(:,2)*py_)**2
+    call smallest_first(n_pairs,half,res)
+    cost = sum(res(1:half))
+    if (cost < best) then
+     best = cost
+     px   = px_
+     py   = py_
+    endif
+   end do
+   if (best == huge(best)) return
+
+   ! Refine: least squares with the best half of the pairs, until it is stable
+   do trial=1,n_refine
+    res  = (dt - coarray(:,1)*px - coarray(:,2)*py)**2
+    work = res
+    call smallest_first(n_pairs,half,work)
+    limit = work(half)
+    a = 0.
+    b = 0.
+    do i=1,n_pairs
+     if (res(i) > limit) cycle
+     a(1,1) = a(1,1) + coarray(i,1)**2
+     a(1,2) = a(1,2) + coarray(i,1)*coarray(i,2)
+     a(2,2) = a(2,2) + coarray(i,2)**2
+     b      = b + coarray(i,:)*dt(i)
+    end do
+    det = a(1,1)*a(2,2) - a(1,2)**2
+    if (det <= 1.d-6*a(1,1)*a(2,2)) exit
+    px_ = (a(2,2)*b(1) - a(1,2)*b(2))/det
+    py_ = (a(1,1)*b(2) - a(1,2)*b(1))/det
+    if (px_ == px .and. py_ == py) exit
+    px = px_
+    py = py_
+   end do
+
+   ! Scatter of the good pairs, from the median deviation
+   res  = abs(dt - coarray(:,1)*px - coarray(:,2)*py)
+   work = res
+   call smallest_first(n_pairs,half,work)
+   scale = 1.4826*work(half)
+   use   = res <= max(2.5*scale, dt_min)
+
+  contains
+   integer function next_random(n)
+    ! Park-Miller generator
+    integer, intent(in) :: n
+    seed = mod(48271*seed, 2147483647_8)
+    next_random = 1 + int(mod(seed,int(n,8)))
+   end function
+  end subroutine
+
+  subroutine smallest_first(n,k,x)
+   ! Reorder x such that x(k) is its k-th smallest value, preceded by the smaller ones
+   integer, intent(in) :: n, k
+   double precision, intent(inout) :: x(n)
+   integer i, j, left, right
+   double precision pivot, tmp
+
+   left  = 1
+   right = n
+   do while (left < right)
+    pivot = x(k)
+    i = left
+    j = right
+    do while (i <= j)
+     do while (x(i) < pivot)
+      i = i + 1
+     end do
+     do while (pivot < x(j))
+      j = j - 1
+     end do
+     if (i <= j) then
+      tmp  = x(i)
+      x(i) = x(j)
+      x(j) = tmp
+      i = i + 1
+      j = j - 1
+     endif
+    end do
+    if (j < k) left  = i
+    if (k < i) right = j
+   end do
+  end subroutine
+
+  subroutine fit_plane_wave(n_pairs,coarray,dt,srate,robust,px,py,error,sigma,Q,vel_dev,bear_dev,n_used)
+   ! Slowness and its uncertainty, from all pairs or (robust) from those that fit
+   integer, intent(in) :: n_pairs
+   double precision, intent(in) :: srate
+   logical, intent(in) :: robust
+   double precision, allocatable, dimension(:)   :: dt, dt_used
+   double precision, allocatable, dimension(:,:) :: coarray, coarray_used, XtX, XtXinv
+   double precision, intent(out) :: px, py, error, sigma, Q, vel_dev, bear_dev
+   integer, intent(out) :: n_used
+   double precision lambda_x, lambda_y, angle
+   logical use(n_pairs)
+   integer i
+
+   use = .true.
+   if (robust) call select_pairs(n_pairs,coarray,dt,1.d0/srate,use)
+   n_used = count(use)
+
+   allocate(coarray_used(n_used,2), dt_used(n_used), XtX(2,2), XtXinv(2,2))
+   dt_used = pack(dt,use)
+   do i=1,2
+    coarray_used(:,i) = pack(coarray(:,i),use)
+   end do
+
+   call get_XtX_matrices(coarray_used,n_used,XtX,XtXinv)
+   call compute_uncertainty_params(XtX,lambda_x,lambda_y,angle)
+   call estimate_slowness(XtXinv,coarray_used,n_used,dt_used,px,py,error)
+   call estimate_sigma_Q(n_used,coarray_used,XtXinv,srate,error,sigma,Q)
+   call compute_uncertainties(sigma,lambda_x,lambda_y,angle,px,py,vel_dev,bear_dev)
+  end subroutine
+
   subroutine estimate_sigma_Q(n_pairs,coarray,XtXinv,srate,error,sigma,Q)
    integer i, j, n_pairs
    double precision srate, error, sigma, Q, trc_R
@@ -125,88 +273,91 @@
   end subroutine
 
   subroutine compute_uncertainties(sigma,lambda_x,lambda_y,angle,px,py,vel_dev,bear_dev)
-   integer i, j, n, imax, jmax
-   double precision lambda_x, lambda_y, angle, px, py, vel_dev, bear_dev, sigma
-   double precision dchi2, term1, term2, px_min, px_max, tmp, dx, dy
-   double precision dmax, phmax, d, ph
-   double precision, allocatable, dimension (:) :: px_, py_
+   ! Uncertainties from the 95% confidence ellipse around (px,py)
+   !
+   ! vel_dev is the largest deviation in trace velocity of the two ends of the
+   ! long axis. bear_dev is the largest angle between (px,py) and the tangents to
+   ! the ellipse through the origin, or 180 if the origin is within the ellipse.
+   double precision, intent(in)  :: sigma, lambda_x, lambda_y, angle, px, py
+   double precision, intent(out) :: vel_dev, bear_dev
+   double precision, parameter :: dchi2 = 5.9915
+   double precision a, b, ca, sa, x, y, dx, dy, d, root, t
+   integer i
 
-   dchi2 = 5.9915
-   term1 = sigma**2/lambda_y
-   term2 = lambda_x/lambda_y
-   n     = 20000;
+   ! half the short and long axis; the short one makes an angle with px
+   a  = sigma*sqrt(dchi2/lambda_x)
+   b  = sigma*sqrt(dchi2/lambda_y)
+   ca = cos((pi/180.)*angle)
+   sa = sin((pi/180.)*angle)
 
-   px_min  = px - px;
-   px_max  = px + px;
+   vel_dev  = 0.
+   bear_dev = 0.
+   if (.not. sigma > 0.) return
 
-   allocate(px_(2*n))
-   allocate(py_(2*n))
-   j = 0
-   do i=1,2*n
-    if (i<=n) then
-     tmp = px_min + (px_max-px_min)*i/n
-     if (term1*dchi2-term2*(tmp-px)**2 >= 0.) then
-      j      = j+1
-      px_(j) = tmp
-      py_(j) = py + sqrt(term1*dchi2-term2*(tmp-px)**2)
-     endif
+   do i=-1,1,2
+    vel_dev = max(vel_dev, abs(1./sqrt((px-i*b*sa)**2+(py+i*b*ca)**2) - 1./sqrt(px**2+py**2)))
+   end do
+
+   ! (px,py) along the axes of the ellipse
+   x =  ca*px + sa*py
+   y = -sa*px + ca*py
+
+   d = (x*b)**2 + (y*a)**2 - (a*b)**2
+   if (d <= 0.) then
+    bear_dev = 180.
+    return
+   endif
+
+   ! The tangents have direction (dx,dy), and touch the ellipse at t*(dx,dy)
+   do i=-1,1,2
+    root = i*sign(sqrt(d),x*y)
+    if (i == 1) then
+     dx = x**2 - a**2
+     dy = x*y + root
     else
-     tmp = px_min + (px_max-px_min)*(i-n)/n
-     if (term1*dchi2-term2*(tmp-px)**2 >= 0.) then
-      j      = j+1
-      px_(j) = tmp
-      py_(j) = py -sqrt(term1*dchi2-term2*(tmp-px)**2)
-     endif
+     dx = x*y - root
+     dy = y**2 - b**2
     endif
+    t  = (x*dx/a**2 + y*dy/b**2) / ((dx/a)**2 + (dy/b)**2)
+    dx = t*dx
+    dy = t*dy
+    bear_dev = max(bear_dev, (180./pi)*abs(atan2(x*dy-y*dx, x*dx+y*dy)))
    end do
-
-   do i=1,j
-    dx = px + cos((pi/180.)*angle)*(px_(i)-px)-sin((pi/180.)*angle)*(py_(i)-py)
-    dy = py + sin((pi/180.)*angle)*(px_(i)-px)+cos((pi/180.)*angle)*(py_(i)-py)
-    px_(i) = dx
-    py_(i) = dy
-   end do
-
-   dmax  = 0;
-   phmax = 0;
-   imax  = 1;
-   jmax  = 1;
-   do i=1,j
-    d  = sqrt((py_(i)-py)**2+(px_(i)-px)**2)
-    ph = abs((180./pi)*atan2(px_(i),py_(i))-(180./pi)*atan2(px,py))
-    if (d > dmax) then
-     imax = i
-     dmax = d
-    endif
-    if (ph > phmax) then
-        jmax = i
-        phmax = ph
-    endif
-   enddo
-
-   vel_dev  = abs(1./sqrt(px_(imax)**2+py_(imax)**2)-1./sqrt(px**2+py**2))
-   bear_dev = abs((180./pi)*atan2(px_(jmax),py_(jmax))-(180./pi)*atan2(px,py))
-
-   deallocate(px_)
-   deallocate(py_)
   end subroutine
 
 
-  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,r,file_format,timeseries)
-    integer i, n_instr, eof, overlap, iargc, oversampling
+  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,r,file_format,timeseries,robust,write_beam)
+    integer i, n_instr, overlap, iargc, oversampling, n_args
+    logical robust, write_beam
     double precision tbinsize
     character(40), allocatable, dimension (:) :: timeseries
     character(40) coordinates, file_format, dummy
     double precision, allocatable, dimension(:,:) :: r
 
     call getarg(1, dummy)
-    read(dummy,*,IOSTAT=eof) coordinates
-    if (eof < 0) then
+    coordinates = dummy
+    if (len_trim(coordinates) == 0) then
       call printUsage()
     endif
     call get_coordinates(coordinates,n_instr,r)
 
-    if (iargc() .ne. 5 + n_instr) then
+    ! Optional last arguments
+    n_args     = iargc()
+    robust     = .false.
+    write_beam = .true.
+    do while (n_args > 5)
+      call getarg(n_args, dummy)
+      if (dummy == '--robust') then
+        robust = .true.
+      elseif (dummy == '--no-bestbeam') then
+        write_beam = .false.
+      else
+        exit
+      endif
+      n_args = n_args - 1
+    end do
+
+    if (n_args .ne. 5 + n_instr) then
       deallocate(r)
       deallocate(timeseries)
       call printUsage()
@@ -245,9 +396,14 @@
     write(6,*) 'Usage:'
     write(6,*) '------'
     write(6,*) 'tdoa <coordinate file> <binsize> <overlap> <oversampling> <ascii|sac> <files>'
+    write(6,*) '                  [--no-bestbeam] [--robust]'
     write(6,*) ' '
     write(6,*) ' - Order of coordinates must match the order of input files'
     write(6,*) ' - Sample rate must be provided in the input file'
+    write(6,*) ' - Options, after the input files:'
+    write(6,*) '     --no-bestbeam : do not write bestbeam.sac'
+    write(6,*) '     --robust      : leave out sensor pairs with a time lag that does not fit a'
+    write(6,*) '                     plane wave, instead of a least-squares fit with all pairs'
     write(6,*) ' '
     write(6,*) ' '
     write(6,*) 'Example: '
@@ -278,6 +434,7 @@
     write(6,*) '  15. Q-value'
     write(6,*) '  16. Std. error azimuth        [deg]'
     write(6,*) '  17. Std. error trace velocity [m/s]'
+    write(6,*) '  18. # of sensor pairs used (only with --robust; 13-17 are for these pairs)'
     write(6,*) ' '
     write(6,*) ' High Q values are indicative of near field arrivals '
     write(6,*) ' '
@@ -298,26 +455,32 @@
 
     integer   i, n_instr, alloc_instr, alloc_samples, n_pairs
     integer   binsize, fbinsize, bin, n_bins, overlap, start_sample, end_sample, oversampling
-    double precision tbinsize, fisher, px, py, bearing, velocity, mccm
-    double precision error, sigma, Q, lambda_x, lambda_y, angle
-    double precision vel_dev, bear_dev, prms, p2p, time, fsrate
+    integer   hop, beam_bin
+    logical   robust, write_beam
+    integer, allocatable, dimension(:) :: n_used
+    double precision tbinsize, bearing, velocity
+    double precision prms, p2p, time, fsrate
     character(40) file_format, fid_beam
 
-    double precision, allocatable, dimension(:,:) :: r, counts, counts_bin, bestbeam
-    double precision, allocatable, dimension(:,:) :: coarray, XtX, XtXinv
+    double precision, allocatable, dimension(:,:) :: r, counts, counts_bin, bestbeam, segment
+    double precision, allocatable, dimension(:,:) :: coarray
     double precision, allocatable, dimension(:)   :: dt, c
+    ! results per window
+    double precision, allocatable, dimension(:)   :: fisher, px, py, mccm, error
+    double precision, allocatable, dimension(:)   :: sigma, Q, vel_dev, bear_dev
 
     character(40), allocatable, dimension (:)     :: timeseries
 
     type(Frequency) :: freq
     type(WFHeader) :: header
+    type(CrossCorrelator) :: cc
 
     alloc_instr = 50
     alloc_samples = 2*24*3600*250
 
     allocate(timeseries(alloc_instr))
     allocate(r(alloc_instr,5))
-    call get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,r,file_format,timeseries)
+    call get_cmd_parameters(n_instr,tbinsize,overlap,oversampling,r,file_format,timeseries,robust,write_beam)
 
     allocate(counts(alloc_samples,n_instr))
     allocate(bestbeam(alloc_samples,1))
@@ -328,7 +491,7 @@
     write(6,*) '----------------------------------'
     call get_timeseries(n_instr,file_format,timeseries,alloc_samples,header,counts)
 
-    binsize = nint(tbinsize*header%srate)
+    call get_windows(tbinsize,overlap,header,binsize,hop,n_bins)
     !fbinsize = 2**(nint(log10(1.0*oversampling*binsize)/log10(2.)))
     fbinsize = oversampling*binsize
 
@@ -342,12 +505,7 @@
      n_pairs = n_pairs + i
     end do
 
-    allocate(counts_bin(binsize,n_instr))
-    allocate(dt(n_pairs))
-    allocate(c(n_pairs))
     allocate(coarray(n_pairs,2))
-    allocate(XtX(2,2))
-    allocate(XtXinv(2,2))
 
     write(6,*) ''
     write(6,*) ''
@@ -361,53 +519,77 @@
     write(6,'(a32,f8.2,a4)') ' Interpolation factor : ', 1.0*fbinsize/binsize, ' x'
     write(6,'(a32,f8.2,a4)') ' Processing sampling  : ', fsrate, ' Hz'
 
-    open (unit=30, file='tdoa.dat')
+    open (unit=30, file='tdoa.dat', status='replace')
     fid_beam = 'bestbeam.sac'
 
     call get_co_array(r,n_instr,coarray)
-    call get_XtX_matrices(coarray,n_pairs,XtX,XtXinv)
-    call compute_uncertainty_params(XtX,lambda_x,lambda_y,angle)
 
-    overlap = binsize - binsize*overlap/100.
-    n_bins = (binsize/overlap)*(header%n_samples/binsize)
 
-    do bin = 2, n_bins - 1
-      start_sample = (bin-1)*overlap+1
+    allocate(fisher(n_bins), px(n_bins), py(n_bins), mccm(n_bins), error(n_bins))
+    allocate(sigma(n_bins), Q(n_bins), vel_dev(n_bins), bear_dev(n_bins), n_used(n_bins))
+
+    ! The windows are independent of each other
+    !$omp parallel default(shared) private(start_sample,end_sample,counts_bin,dt,c,cc,segment)
+    allocate(counts_bin(binsize,n_instr))
+    allocate(dt(n_pairs))
+    allocate(c(n_pairs))
+    call xcorr_create(binsize,fbinsize,cc)
+
+    !$omp do schedule(dynamic)
+    do bin = 1, n_bins
+      start_sample = (bin-1)*hop+1
       end_sample   = start_sample + (binsize-1)
-      time         = header%tzero + ((start_sample + end_sample-1) / 2.0 ) / header%srate
 
       counts_bin(1:binsize,1:n_instr) = counts(start_sample:end_sample,1:n_instr)
       call window_data(n_instr,binsize,counts_bin)
-      call get_timelags(counts_bin,binsize,fbinsize,fsrate,n_instr,dt,c)
-      mccm = sum(c)/max(1,size(c))
+      call get_timelags(counts_bin,binsize,fbinsize,fsrate,n_instr,cc,dt,c)
+      mccm(bin) = sum(c)/max(1,size(c))
    
-      call estimate_slowness(XtXinv,coarray,n_pairs,dt,px,py,error)   
-      call estimate_sigma_Q(n_pairs,coarray,XtXinv,header%srate,error,sigma,Q)
-      call compute_uncertainties(sigma,lambda_x,lambda_y,angle,px,py,vel_dev,bear_dev)
+      call fit_plane_wave(n_pairs,coarray,dt,header%srate,robust,px(bin),py(bin),error(bin), &
+  &                      sigma(bin),Q(bin),vel_dev(bin),bear_dev(bin),n_used(bin))
+      call beam_segment(counts,header%n_samples,start_sample,binsize,n_instr,header%srate,r,px(bin),py(bin), &
+  &                    segment)
+      call compute_f_ratio(start_sample,binsize,n_instr,header%srate,segment,r,px(bin),py(bin),fisher(bin))
+    end do
+    !$omp end do
 
-      call compute_f_ratio(start_sample,binsize,n_instr,header%srate,counts,r,px,py,fisher)
-      call get_bestbeam(bin,start_sample,header,counts,binsize,n_instr,overlap,r,px,py,bestbeam,prms,p2p,freq)
-      call convert_slowness(px,py,bearing,velocity)
+    call xcorr_destroy(cc)
+    deallocate(counts_bin)
+    deallocate(dt)
+    deallocate(c)
+    !$omp end parallel
 
-      write (30,99) time, fisher, bearing, velocity, px, py, prms, p2p, n_instr, &
-&             freq%center, ' ---', mccm, error, sigma, Q, bear_dev, vel_dev
+    ! In order of time, as the best beams of successive windows can overlap
+    do bin = 1, n_bins
+      start_sample = (bin-1)*hop+1
+      end_sample   = start_sample + (binsize-1)
+      time         = header%tzero + ((start_sample + end_sample-1) / 2.d0 ) / header%srate
+
+      ! get_bestbeam stores every (binsize/hop)-th window; also store the first
+      ! and last one, so that the best beam covers all windows
+      beam_bin = bin
+      if (bin == 1 .or. bin == n_bins) beam_bin = 0
+      call beam_segment(counts,header%n_samples,start_sample,binsize,n_instr,header%srate,r,px(bin),py(bin), &
+  &                    segment)
+      call get_bestbeam(beam_bin,start_sample,header,segment,binsize,n_instr,hop,r,px(bin),py(bin),bestbeam,prms,p2p,freq)
+      call convert_slowness(px(bin),py(bin),bearing,velocity)
+
+      write (30,99,advance='no') time, fisher(bin), bearing, velocity, px(bin), py(bin), prms, p2p, n_instr, &
+&             freq%center, ' ---', mccm(bin), error(bin), sigma(bin), Q(bin), bear_dev(bin), vel_dev(bin)
 99    format (f10.2, 1x, f10.2, 1x, f8.2, 1x, f10.2, 1x, e11.3, 1x, e11.3, 1x, e11.3, 1x, e11.3, 1x, i2, &
 &                1x, f8.3 , a4, 1x, f4.2, 1x, e11.3, 1x, e11.3, 1x, f10.2, 1x, f10.2, 1x, f10.2)
+      if (robust) write (30,'(1x,i4)',advance='no') n_used(bin)
+      write (30,*)
     end do
 
-    call write_sac(fid_beam,header,bestbeam)
+    if (write_beam) call write_sac(fid_beam,header,bestbeam)
 
     close(30)
 
     deallocate(r)
-    deallocate(dt)
-    deallocate(c)
     deallocate(counts)
-    deallocate(XtX)
-    deallocate(XtXinv)
     deallocate(coarray)
     deallocate(bestbeam)
-    deallocate(counts_bin)
     deallocate(timeseries)
 
   end program tdoa
