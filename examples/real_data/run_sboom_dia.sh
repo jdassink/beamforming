@@ -1,4 +1,4 @@
-# File: run_real_data.sh
+# File: run_sboom_dia.sh
 
 # This real data dataset contains the following
 
@@ -14,7 +14,7 @@
 script=../../python/array_process.py
 array_name='NL.DIA'
 inventory='../NL.DIA.xml'
-deconvolution='' # or 'response'
+deconvolution='none' # data are in Pa already; use 'gain' or 'response' for counts
 skip_elements=''
 
 starttime='2007-247T20:00:00'

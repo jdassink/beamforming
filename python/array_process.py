@@ -15,288 +15,411 @@ Python driver program for various array processing routines
     GNU General Public License, Version 3
     (https://www.gnu.org/licenses/gpl-3.0.en.html)
 """
-import os
-import sys
-import shutil
 import argparse
+import os
+import resource
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
 import numpy as np
+from obspy import Stream, UTCDateTime, read_inventory
 
-from obspy import UTCDateTime, read_inventory, Stream
-# from obspy.signal.filter import envelope
+from waveforms.metadata import (df_to_ascii, get_gain, inv_to_df,
+                                select_inventory)
 from waveforms.waveform import get_data
-from waveforms.metadata import select_inventory, inv_to_df, df_to_ascii, get_gain
 
-bf_methods = ['ccts', 'freqfisher', 'tdoa', 'timefisher', 'tfreqfisher', 'timefisherCDF']
+# The Fortran programs are in the parent directory of this script
+BIN_DIR = Path(__file__).resolve().parent.parent
+
+# Longer time spans are processed in parts of one day
+MAX_SPAN = 24*3600
+
+DESCRIPTIONS = {
+    'ccts': 'Cross-correlation Trace Stacking (CCTS)',
+    'freqfisher': 'FK Fisher',
+    'tdoa': 'Time Delay of Arrival (TDOA)',
+    'timefisher': 'Time-domain Fisher',
+    'tfreqfisher': 'FK+ Fisher',
+    'timefisherCDF': 'Time-domain Fisher (NetCDF)',
+}
+
+# Output file of each program, if it is not <method>.dat
+OUTPUT_FILES = {'timefisherCDF': 'timefisher.nc'}
+
+# Programs that can write the best beam
+BESTBEAM_METHODS = ['ccts', 'tdoa', 'timefisher', 'timefisherCDF']
+
 
 def main(argv):
-    print ('')
-    print ('='*40)
-    print (' --- Array Processing Wrapper Script ---')
-    print ('='*40)
-    print ('')
-    # Get command line parameters
+    # Keep the messages of this script and of the programs in the right order,
+    # also if they are written to a log file
+    sys.stdout.reconfigure(line_buffering=True)
+
     proc = process_cli(argv)
+    print('')
+    print('='*40)
+    print(' --- Array Processing Wrapper Script ---')
+    print('='*40)
+    print('')
+
+    program = find_program(proc.method)
     inv = get_inventory(proc)
 
-    # Get waveform data
-    data_source = dict(local=proc.data_root)
-    st = get_data(data_source, inventory=inv,
-                  starttime=proc.starttime,
-                  endtime=proc.endtime)
+    runs = []
+    n_failed = 0
+    for t0, t1 in time_spans(proc.starttime, proc.endtime):
+        print(f'Processing timespan {t0} - {t1}')
+        if t1 - t0 < proc.binsize:
+            print(' - Shorter than the time bin, skipped')
+            continue
 
-    # Update inventory based on available data
-    invs = select_inventory(st, inv,
-                            starttime=proc.starttime,
-                            endtime=proc.endtime)
-    proc.__setattr__('inventory', invs)
+        clock = time.perf_counter()
+        st = get_data({'local': proc.data_root}, inventory=inv,
+                      starttime=t0, endtime=t1)
+        st = prepare_data(st, inv, proc, t0, t1)
+        t_prepare = time.perf_counter() - clock
+        if len(st) == 0:
+            print(' - No data, skipped')
+            continue
 
-    # Start processing
-    t0 = proc.starttime
-    t1 = proc.endtime
-    ndays = (t1.datetime-t0.datetime).days
+        print(f'\n{st}\n')
+        run = array_processing(st, inv, proc, program, t0)
+        if run is None:
+            n_failed += 1
+            continue
+        run.update(starttime=t0, t_prepare=t_prepare,
+                   t_data=max(tr.stats.npts*tr.stats.delta for tr in st))
+        runs.append(run)
+        print_run(proc.method, run)
 
-    if ndays >= 1:
-        for day in range(0,ndays):
-            dt0 = t0  + day*24*3600
-            dt1 = dt0 + 24*3600
-            proc.__setattr__('starttime', dt0)
-            proc.__setattr__('endtime', dt1)
-            stt = prepare_data(st, proc)
-            run_process(stt, proc, verbose=proc.verbose)
-    else:
-        stt = prepare_data(st, proc)
-        run_process(stt, proc, verbose=proc.verbose)
+    print_statistics(proc.method, runs)
+    if n_failed > 0:
+        sys.exit(f'ERROR: {proc.method} failed for {n_failed} time span(s)')
 
-    return
 
-# Helper functions
+# Array processing
 
-def array_processing(st, proc, verbose):
-    stationtable = export_stationtable(proc)
-    data_files = export_datafiles(st)
-    data_files = " ".join(data_files)
+def find_program(method):
+    """
+    Return the path of the Fortran program in the parent directory
+    """
+    program = BIN_DIR / method
+    if not os.access(program, os.X_OK):
+        sys.exit(f'ERROR: {program} not found. Run ./configure and make in '
+                 f'{BIN_DIR} first.')
+    print(f' - Using {program}')
+    return program
 
-    beam_options = '' if proc.bestbeam else ' --no-bestbeam'
-    sponge_options = ''
+
+def build_command(proc, program, stationtable, data_files, t0):
+    """
+    Return the command as a list of arguments
+    """
+    window = [proc.binsize, proc.overlap]
+    grid = [*(proc.theta or []), *(proc.c_trace or []), proc.grid_type]
+    bands = proc.freq[:3]
+    if len(proc.freq) > 3:
+        bands.append(int(proc.freq[3]))   # number of frequencies to average
+
+    beam_options = [] if proc.bestbeam else ['--no-bestbeam']
+    sponge_options = []
     if proc.sponge:
-        sponge_options += f' --sponge={proc.sponge}'
+        sponge_options.append(f'--sponge={proc.sponge}')
     if proc.sponge_n:
-        sponge_options += f' --sponge-n={proc.sponge_n}'
+        sponge_options.append(f'--sponge-n={proc.sponge_n}')
 
+    options = []
     if proc.method == 'ccts':
-        print (' - Cross-correlation Trace Stacking (CCTS) analysis...')
         oversampling = 1
-        cmd  = f'{proc.method} {stationtable} ' \
-        f'{proc.binsize} {proc.overlap} {oversampling} ' \
-        f'{proc.theta[0]} {proc.theta[1]} {proc.theta[2]} ' \
-        f'{proc.c_trace[0]} {proc.c_trace[1]} {proc.c_trace[2]} ' \
-        f'{proc.grid_type} {proc.grid_return} sac {data_files}'
-        cmd += beam_options + sponge_options
+        args = [*window, oversampling, *grid, proc.grid_return]
+        options = beam_options + sponge_options
 
     elif proc.method == 'freqfisher':
-        print (' - FK Fisher analysis...')
-        cmd  = f'{proc.method} {stationtable} ' \
-               f'{proc.binsize} {proc.overlap} ' \
-               f'{proc.freq[0]} {proc.freq[1]} ' \
-               f'{proc.freq[2]} {proc.freq[3]} ' \
-               f'{proc.theta[0]} {proc.theta[1]} {proc.theta[2]} ' \
-               f'{proc.c_trace[0]} {proc.c_trace[1]} {proc.c_trace[2]} ' \
-               f'{proc.grid_type} sac {data_files}'
+        args = [*window, *bands, *grid]
 
     elif proc.method == 'tdoa':
-        print (' - Time Delay of Arrival (TDOA) analysis...')
-        cmd  = f'{proc.method} {stationtable} ' \
-        f'{proc.binsize} {proc.overlap} ' \
-        f'{proc.tdoa_interpolation} sac {data_files}'
-        cmd += beam_options
-        if proc.robust:
-            cmd += ' --robust'
+        args = [*window, proc.tdoa_interpolation]
+        options = beam_options + (['--robust'] if proc.robust else [])
 
     elif proc.method == 'tfreqfisher':
-        print (' - FK+ Fisher analysis...')
-        td_file = '{}_{}.dat'.format(proc.timedomain_detector_method,
-                                     int(proc.starttime.timestamp))
-        shutil.copyfile(td_file, 'timefisher.dat')
-        cmd  = f'{proc.method} {stationtable} ' \
-               f'{proc.binsize} {proc.overlap} ' \
-               f'{proc.freq[0]} {proc.freq[1]} ' \
-               f'{proc.freq[2]} {proc.freq[3]} ' \
-               f'sac {data_files}'
+        args = [*window, *bands]
 
     elif proc.method == 'timefisher':
-        print (' - Time-domain Fisher analysis...')
-        cmd  = f'{proc.method} {stationtable} ' \
-        f'{proc.binsize} {proc.overlap} ' \
-        f'{proc.theta[0]} {proc.theta[1]} {proc.theta[2]} ' \
-        f'{proc.c_trace[0]} {proc.c_trace[1]} {proc.c_trace[2]} ' \
-        f'{proc.grid_type} {proc.grid_return} sac {data_files}'
-        cmd += beam_options + sponge_options
+        args = [*window, *grid, proc.grid_return]
+        options = beam_options + sponge_options
 
     elif proc.method == 'timefisherCDF':
-        print (' - Time-domain Fisher analysis...')
-        cmd  = f'{proc.method} {stationtable} ' \
-        f'{proc.binsize} {proc.overlap} {proc.starttime.timestamp} ' \
-        f'{proc.theta[0]} {proc.theta[1]} {proc.theta[2]} ' \
-        f'{proc.c_trace[0]} {proc.c_trace[1]} {proc.c_trace[2]} ' \
-        f'{proc.grid_type} {proc.grid_return} sac {data_files}'
+        args = [*window, int(t0.timestamp), *grid, proc.grid_return]
+        options = beam_options + sponge_options
 
-    if verbose:
-        print(cmd)
-    os.system(cmd)
+    cmd = [program, stationtable, *args, 'sac', *data_files, *options]
+    return [str(item) for item in cmd]
 
-    processor_output = f'{proc.method}.dat'
-    results_file = '{}_{}.dat'.format(proc.method,
-                                      int(proc.starttime.timestamp))
-    print (' - Writing output to [ %s ]' % results_file)
-    os.rename(processor_output, results_file)
-    try:
-        bestbeam_file = 'bestbeam_{}.sac'.format(int(proc.starttime.timestamp))
-        os.rename('bestbeam.sac', bestbeam_file)
-    except:
-        pass
-    return
 
-def run_process(st, proc, verbose):
+def array_processing(st, inv, proc, program, t0):
     """
-    Wrapper function to call processes. Only when data is present
+    Run one of the programs. Returns its run time, or None if it failed
     """
-    if len(st) > 0:
-        print('')
-        print(st)
-        print('')
-        array_processing(st, proc, verbose)
-    return
+    label = int(t0.timestamp)
+    output = Path(OUTPUT_FILES.get(proc.method, f'{proc.method}.dat'))
+    bestbeam = Path('bestbeam.sac')
+    write_beam = proc.bestbeam and proc.method in BESTBEAM_METHODS
+
+    stationtable = export_stationtable(st, inv, proc, t0)
+    if stationtable is None:
+        return None
+    data_files = export_datafiles(st)
+    if proc.method == 'tfreqfisher':
+        td_file = Path(f'{proc.timedomain_detector_method}_{label}.dat')
+        if not td_file.exists():
+            print(f' - ERROR: {td_file} not found')
+            return None
+        shutil.copyfile(td_file, 'timefisher.dat')
+
+    # Output of an earlier run should not be taken for output of this one
+    output.unlink(missing_ok=True)
+    if write_beam:
+        bestbeam.unlink(missing_ok=True)
+
+    print(f' - {DESCRIPTIONS[proc.method]} analysis...')
+    cmd = build_command(proc, program, stationtable, data_files, t0)
+    if proc.verbose:
+        print(' '.join(cmd))
+
+    cpu = cpu_time()
+    clock = time.perf_counter()
+    status = subprocess.run(cmd).returncode
+    run = {'t_run': time.perf_counter() - clock, 't_cpu': cpu_time() - cpu}
+
+    if status != 0 or not output.exists():
+        print(f' - ERROR: {proc.method} failed (exit status {status})')
+        return None
+
+    results_file = f'{proc.method}_{label}{output.suffix}'
+    print(f' - Writing output to [ {results_file} ]')
+    output.replace(results_file)
+    if write_beam and bestbeam.exists():
+        bestbeam.replace(f'bestbeam_{label}.sac')
+    return run
+
+
+# Run-time statistics
+
+def cpu_time():
+    """
+    CPU time of all programs that were run so far, summed over the cores (s)
+    """
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def print_run(method, run):
+    print(f' - Run time of {method}: {run["t_run"]:.2f} s '
+          f'({run["t_cpu"]/run["t_run"]:.1f} cores in use, '
+          f'{run["t_data"]/run["t_run"]:.0f} x faster than real time)\n')
+
+
+def print_statistics(method, runs):
+    """
+    Table with the run time per time span, plus the totals
+    """
+    if not runs:
+        return
+
+    def line(label, data, prepare, run, cpu):
+        return (f' {label:<20s} {data/3600:9.2f} {prepare:12.2f} {run:12.2f} '
+                f'{cpu:12.2f} {cpu/run:7.1f} {data/run:12.0f}')
+
+    keys = ['t_data', 't_prepare', 't_run', 't_cpu']
+    header = (f' {"Start time":<20s} {"Data [h]":>9s} {"Prepare [s]":>12s} '
+              f'{"Run [s]":>12s} {"CPU [s]":>12s} {"Cores":>7s} '
+              f'{"x real time":>12s}')
+
+    print(f'Run-time statistics of {method}')
+    print('-'*len(header))
+    print(header)
+    for run in runs:
+        print(line(run['starttime'].strftime('%Y-%m-%dT%H:%M:%S'),
+                   *(run[key] for key in keys)))
+
+    if len(runs) > 1:
+        print('-'*len(header))
+        print(line('Total', *(sum(run[key] for run in runs) for key in keys)))
+        t_run = [run['t_run'] for run in runs]
+        print(f' Run time per time span: mean {np.mean(t_run):.2f} s, '
+              f'min {min(t_run):.2f} s, max {max(t_run):.2f} s')
+    print('')
+
+
+# Data preparation
+
+def time_spans(t0, t1):
+    """
+    Split a period in days. The last part can be shorter
+    """
+    while t0 < t1:
+        yield t0, min(t0 + MAX_SPAN, t1)
+        t0 += MAX_SPAN
+
 
 def export_datafiles(st):
     """
     Function to write files for array processing as SAC files
     """
     data_files = []
-
     for tr in st:
-        fid = '{}.SAC'.format(tr.id)
+        fid = f'{tr.id}.SAC'
         tr.write(fid, 'SAC')
         data_files.append(fid)
     return data_files
+
+
+def export_stationtable(st, inv, proc, t0):
+    """
+    Wrapper function to export inventory to stationtable
+
+    The table has the elements in st only, in the same order as the data files.
+    Returns None if they do not match, e.g. if a sensor was replaced that day
+    """
+    invs = select_inventory(st, inv, starttime=t0, endtime=st[0].stats.endtime)
+    df = inv_to_df(invs, compute_offset=True)
+    if len(df) != len(st):
+        print(f' - ERROR: {len(st)} data files, but {len(df)} channels in the '
+              f'inventory for this time span')
+        return None
+    fid_stationtable = f'{proc.name}.dat'
+    df_to_ascii(df, fid_stationtable, print_offset=True)
+    return fid_stationtable
+
 
 def get_inventory(proc):
     """
     Return inventory, excluding the channels to be skipped
     """
     inv = read_inventory(proc.inventory)
-    try:
-        for item in proc.skip_elements:
-            (net, sta, loc, cha) = item.split('.')
-            inv = inv.remove(network=net, station=sta, location=loc, channel=cha)
-    except:
-        pass
+    for item in proc.skip_elements or []:
+        (net, sta, loc, cha) = item.split('.')
+        inv = inv.remove(network=net, station=sta, location=loc, channel=cha)
     return inv
 
-def export_stationtable(proc):
+
+def prepare_data(st, inv, proc, t0, t1):
     """
-    Wrapper function to export inventory to stationtable
+    Return merged, filtered and resampled data between t0 and t1
     """
-    df = inv_to_df(proc.inventory, compute_offset=True)
-    fid_stationtable = proc.name+'.dat'
-    df_to_ascii(df, fid_stationtable, print_offset=True)
-    return fid_stationtable
+    st = trim_stream(st, t0, t1)
+    if len(st) == 0:
+        return st
 
-def prepare_data(st, proc):
-    print ('Processing timespan {} - {}'.format(proc.starttime, proc.endtime))
+    print(' - Merging data...')
+    for tr in st:
+        tr.data = tr.data.astype(np.float64)
+    st.merge(fill_value='interpolate')
+    st.sort(keys=['station', 'starttime'])
 
-    stt = trim_stream(st, proc)
-    if len(stt) > 0:
-        # Throwing away bad traces
-        for tr in stt:
-            tr.data = tr.data.astype(np.float64)
-            if tr.stats.npts == 1:
-                stt.remove(tr)
-    
-        print (' - Merging data...')
-        stt.merge(fill_value='interpolate')
-        stt.sort(keys=['station','starttime'])
+    print(' - Detrending data...')
+    st.detrend()
 
-        print (' - Detrending data...')
-        stt.detrend()
+    fmin, fmax = proc.freq[:2]
+    if proc.deconvolution == 'response':
+        print(' - Deconvolving instrument response and filtering data '
+              f'[{fmin:.2f} - {fmax:.2f}] Hz')
+        st.attach_response(inv)
+        st.remove_response(pre_filt=[0.9*fmin, fmin, fmax, 1.1*fmax])
 
-        fmin = proc.freq[0]
-        fmax = proc.freq[1]
-        print (f' - Filtering data [{fmin:.2f} - {fmax:.2f}] Hz')
-        if proc.deconvolution == 'response':
-            print ('  - Deconvolving instrument response...')
-            stt.attach_response(proc.inventory)
-            pre_filt = [0.9*fmin, fmin, fmax, 1.1*fmax]
-            stt.remove_response(pre_filt=pre_filt)
-
-        elif proc.deconvolution == 'gain':
-            print ('  - Correcting for instrument gain...')
-            for tr in stt:
-                gain = get_gain(proc.inventory, tr,
-                                starttime=proc.starttime,
-                                endtime=proc.endtime)
+    else:
+        if proc.deconvolution == 'gain':
+            print(' - Correcting for instrument gain...')
+            for tr in st:
+                try:
+                    gain = get_gain(inv, tr, starttime=t0, endtime=t1)
+                except (AttributeError, IndexError):
+                    sys.exit(f'ERROR: no gain for {tr.id} in the inventory')
                 tr.data *= 1.0/gain
+        print(f' - Filtering data [{fmin:.2f} - {fmax:.2f}] Hz')
+        st.filter('bandpass', corners=4, zerophase=True,
+                  freqmin=fmin, freqmax=fmax)
 
-            stt.filter('bandpass', corners=4, zerophase=True,
-                    freqmin=fmin, freqmax=fmax)
+    if proc.sampling_rate:
+        print(f' - Resampling data to {proc.sampling_rate:g} Hz...')
+        for tr in st:
+            if tr.stats.sampling_rate != proc.sampling_rate:
+                tr.interpolate(proc.sampling_rate, method='linear')
 
-        if proc.sampling_rate:
-            print (' - Anti-alias filter and resampling data...')
-            for tr in stt:
-                fs = tr.stats.sampling_rate
-                if  fs != proc.sampling_rate:
-                    tr.interpolate(proc.sampling_rate, method='linear')
+    if proc.normalize:
+        st.normalize()
 
-        if proc.normalize:
-            st.normalize()
-    return stt
+    return align_starttimes(st)
 
-def trim_stream(st, proc):
+
+def trim_stream(st, t0, t1):
     """
-    Function to trim dataset to start end endtime
+    Function to trim dataset to start and end time, without traces that have
+    less than two samples
     """
     stt = Stream()
     for tr in st:
-        dt = tr.stats.delta
-        stt += tr.copy().trim(proc.starttime, proc.endtime-dt)
+        trt = tr.slice(t0, t1 - tr.stats.delta)
+        if trt.stats.npts > 1:
+            stt.append(trt.copy())
     return stt
 
+
+def align_starttimes(st):
+    """
+    The programs assume that all files start at the same time
+    """
+    t0 = max(tr.stats.starttime for tr in st)
+    late = [tr.id for tr in st if tr.stats.starttime == t0]
+    if any(t0 - tr.stats.starttime > 0.5*tr.stats.delta for tr in st):
+        print(f' - WARNING: not all data start at the same time. Using data '
+              f'from {t0}, the start of {", ".join(late)}')
+        st.trim(starttime=t0)
+    return st
+
+
+# Command line
+
 def comma_list(s):
-    return [ item.strip() for item in s.split(',') ]
+    return [item.strip() for item in s.split(',')]
+
 
 def parameter_list(s):
-    return list(map(float, s.split('/')))
+    return [float(item) for item in s.split('/')]
+
 
 def process_cli(argv):
     parser = argparse.ArgumentParser()
 
     # Required arguments
-    parser.add_argument('-n', '--name',
+    parser.add_argument('-n', '--name', required=True,
         type=str, metavar='Array name'
         )
-    parser.add_argument('-m', '--method',
-        type=str, choices=bf_methods
+    parser.add_argument('-m', '--method', required=True,
+        type=str, choices=list(DESCRIPTIONS)
         )
-    parser.add_argument('-inv', '--inventory',
+    parser.add_argument('-inv', '--inventory', required=True,
         type=str, metavar='StationXML inventory (.xml)'
         )
-    parser.add_argument('-st', '--starttime',
-        type=lambda t: UTCDateTime(t),
-        metavar='Start time (ObsPy compatible string)'
+    parser.add_argument('-st', '--starttime', required=True,
+        type=UTCDateTime, metavar='Start time (ObsPy compatible string)'
         )
-    parser.add_argument('-et', '--endtime',
-        type=lambda t: UTCDateTime(t),
-        metavar='End time (ObsPy compatible string)'
+    parser.add_argument('-et', '--endtime', required=True,
+        type=UTCDateTime, metavar='End time (ObsPy compatible string)'
         )
-    parser.add_argument('-bs', '--binsize',
+    parser.add_argument('-bs', '--binsize', required=True,
         type=float, metavar='Time-bin (s)'
         )
-    parser.add_argument('-ov', '--overlap',
-        type=int, metavar='Overlap window (%)'
+    parser.add_argument('-ov', '--overlap', required=True,
+        type=int, metavar='Overlap window (%%)'
         )
-    parser.add_argument('-fr', '--freq',
+    parser.add_argument('-fr', '--freq', required=True,
         type=parameter_list, metavar='fmin/fmax (td) or fmin/fmax/fstep/fav (fd)'
         )
-    parser.add_argument('-dr', '--data_root',
+    parser.add_argument('-dr', '--data_root', required=True,
         type=str, metavar='Root directory SDS structure'
         )
 
@@ -320,7 +443,10 @@ def process_cli(argv):
         metavar='Stations to skip: <NET.STA.LOC.CHAN>,<NET.STA.LOC.CHAN>'
         )
     parser.add_argument('-decon', '--deconvolution',
-        nargs='?', type=str, choices=['gain','response']
+        nargs='?', type=str, choices=['gain','response','none'],
+        default='gain', const='gain',
+        help='gain (default), response, or none for data that are already in '
+             'physical units. The data are always filtered between fmin and fmax'
         )
     parser.add_argument('-fs', '--sampling_rate',
         nargs='?', type=float,
@@ -333,16 +459,17 @@ def process_cli(argv):
     parser.add_argument('-tdm', '--timedomain_detector_method',
         nargs='?', type=str, choices=['ccts', 'tdoa', 'timefisher']
         )
-    parser.add_argument('--normalize', default=False, 
+    parser.add_argument('--normalize', default=False,
                         action=argparse.BooleanOptionalAction)
 
     parser.add_argument('--bestbeam', default=True,
                         action=argparse.BooleanOptionalAction,
-                        help='Write the best beam as SAC file (timefisher, ccts and tdoa)')
+                        help='Write the best beam as SAC file (timefisher, '
+                             'timefisherCDF, ccts and tdoa)')
 
     parser.add_argument('--sponge', type=float, metavar='X',
                         help='Add beams around the slowness grid, up to X times '
-                             'its largest slowness (timefisher and ccts)')
+                             'its largest slowness (timefisher, timefisherCDF and ccts)')
     parser.add_argument('--sponge-n', type=int, metavar='N',
                         help='Number of sponge beams along px and py')
 
@@ -351,9 +478,40 @@ def process_cli(argv):
                              'fit a plane wave (tdoa only)')
 
     parser.add_argument('-v', dest='verbose', action='store_true')
-    args = parser.parse_args()
-
+    args = parser.parse_args(argv)
+    check_arguments(parser, args)
     return args
 
+
+def check_arguments(parser, args):
+    """
+    Check the arguments that are only needed for some of the methods
+    """
+    if args.endtime <= args.starttime:
+        parser.error('-et must be later than -st')
+
+    if args.method in ('freqfisher', 'tfreqfisher'):
+        if len(args.freq) != 4:
+            parser.error(f'{args.method} needs -fr fmin/fmax/fstep/fav')
+    elif len(args.freq) < 2:
+        parser.error(f'{args.method} needs -fr fmin/fmax')
+
+    if args.method not in ('tdoa', 'tfreqfisher'):
+        for option, value in (('-th', args.theta), ('-ct', args.c_trace)):
+            if value is None or len(value) != 3:
+                parser.error(f'{args.method} needs {option} min/max/step')
+        if args.grid_type is None:
+            parser.error(f'{args.method} needs -gt')
+        if args.grid_return is None and args.method != 'freqfisher':
+            parser.error(f'{args.method} needs -gr')
+
+    if args.method == 'tfreqfisher' and args.timedomain_detector_method is None:
+        parser.error('tfreqfisher needs -tdm')
+
+    for item in args.skip_elements or []:
+        if item.count('.') != 3:
+            parser.error(f'-el {item}: should be NET.STA.LOC.CHAN')
+
+
 if __name__ == "__main__":
-   main(sys.argv[1:])
+    main(sys.argv[1:])

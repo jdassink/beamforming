@@ -24,7 +24,7 @@
 script=../../../python/array_process.py
 array_name='NL.DIA'
 inventory='../../NL.DIA.xml'
-deconvolution='gain' # or 'response'
+deconvolution='none' # data are in Pa already; use 'gain' or 'response' for counts
 skip_elements=''
 
 starttime='2007-01-01T00:00:00'

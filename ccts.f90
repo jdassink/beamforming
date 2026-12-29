@@ -180,13 +180,14 @@
     type(Frequency) :: freq
     type(WFHeader) :: header
 
-    double precision, allocatable, dimension(:) :: results, sponge_results
+    double precision, allocatable, dimension(:) :: results
     double precision, allocatable, dimension(:,:) :: r, counts, counts_bin, bestbeam, segment
     double precision, allocatable, dimension(:,:) :: coarray, cc_traces
     character(40), allocatable, dimension (:) :: timeseries
-    character(40) file_format, fid_beam, statistic
+    double precision, allocatable, dimension(:,:) :: cc_cum_sq, grid_results, sponge_results
+    real(bk), allocatable, dimension(:,:) :: cc_padded
+    character(40) file_format, fid_beam
 
-    statistic = 'fisher'
     alloc_instr = 50
     alloc_samples = 2*24*3600*250
 
@@ -200,8 +201,8 @@
 
     allocate(counts(alloc_samples,n_instr))
     allocate(bestbeam(alloc_samples,1))
-    allocate(results(s_grid%n_beams))
-    if (sponge%n_beams > 0) allocate(sponge_results(sponge%n_beams))
+    allocate(results(s_grid%n_beams), grid_results(s_grid%n_beams,1))
+    if (sponge%n_beams > 0) allocate(sponge_results(sponge%n_beams,1))
 
     write(6,*) ' '
     write(6,*) ' '
@@ -261,7 +262,7 @@
     endif
 
     allocate(counts_bin(binsize,n_instr))
-    allocate(cc_traces(fbinsize+2*zpd,n_pairs))
+    allocate(cc_traces(fbinsize,n_pairs))
 
     open (unit=30, file='ccts.dat', status='replace')
     fid_beam = 'bestbeam.sac'
@@ -273,9 +274,14 @@
 
       counts_bin(1:binsize,1:n_instr) = counts(start_sample:end_sample,1:n_instr)
       call window_data(n_instr,binsize,counts_bin)
-      call get_cc_traces(counts_bin,binsize,fbinsize,zpd,fsrate,n_instr,cc_traces)
+      call get_cc_traces(counts_bin,binsize,fbinsize,n_instr,cc_traces)
 
-      call beamgrid(statistic,zpd+1,fsrate,fbinsize,s_grid,n_pairs,coarray,cc_traces,results)
+      ! The correlation functions are different for every window, so they are
+      ! stacked as a record that consists of one window
+      call pad_timeseries(cc_traces,fbinsize,n_pairs,zpd,cc_padded,cc_cum_sq)
+      call beamgrid_windows(1,1,fbinsize,fbinsize,fsrate,s_grid,n_pairs,coarray, &
+  &                         cc_padded,cc_cum_sq,grid_results)
+      results = grid_results(:,1)
 
       if (s_grid%max_all == 'max') then
         call beamgrid_maximum(results,k)
@@ -294,7 +300,8 @@
         ! Without sponge, a maximum on the edge of the grid can be the flank of one
         ! outside it. The sponge beams tell if that is the case.
         if (sponge%n_beams > 0) then
-         call beamgrid(statistic,zpd+1,fsrate,fbinsize,sponge,n_pairs,coarray,cc_traces,sponge_results)
+         call beamgrid_windows(1,1,fbinsize,fbinsize,fsrate,sponge,n_pairs,coarray, &
+  &                            cc_padded,cc_cum_sq,sponge_results)
          valid = results(k) >= maxval(sponge_results)
         else
          valid = .not. on_grid_edge(s_grid,k)
@@ -334,9 +341,9 @@
     if (.not. is_square(s_grid)) deallocate(s_grid%bearing, s_grid%trcvel)
     deallocate(s_grid%bi)
     deallocate(s_grid%ci)
-    deallocate(cc_traces)
+    deallocate(cc_traces,cc_padded,cc_cum_sq)
     deallocate(counts_bin)
     deallocate(bestbeam)
-    deallocate(results)
+    deallocate(results,grid_results)
 
   end program ccts

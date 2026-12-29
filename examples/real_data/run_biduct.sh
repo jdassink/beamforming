@@ -1,20 +1,29 @@
-# File: run_real_data.sh
+# File: run_biduct.sh
 
-# This real data dataset contains the following
+# This example uses one day of infrasound recordings of IMS station I48TN in Tunisia,
+# 17 January 2011. It is the dataset of the following paper:
 
-#  - 13 Seismic Analysis Code (SAC) files that contain the waveforms
-#  -  1 stationtable file of infrasound array DIA (see Evers, 2008)
+#   Assink, J. D., R. Waxler, P. Smets, and L. G. Evers (2014), Bidirectional infrasonic
+#   ducts associated with sudden stratospheric warming events, J. Geophys. Res. Atmos.,
+#   119, 1140-1153, https://doi.org/10.1002/2013JD021062
 
-# Note that 3 elements we not functioning and are not included in the stationtable either
-# An analysis of this case can be found on page 44 of Evers, 2008:
-# https://repository.tudelft.nl/islandora/object/uuid%3A4de38d6f-8f68-4706-bf34-4003d3dff0ce 
+# A minor sudden stratospheric warming in January 2011 led to a bidirectional duct (bi-duct)
+# in the middle atmosphere. As a result, microbaroms from the Mediterranean and from the
+# Atlantic Ocean could be observed in the same period.
 
-# To process the full recording with 12 second time windows with 90% overlap:
+# The waveforms and the station inventory are not part of this repository. The data are
+# available through the virtual Data Exploitation Centre (vDEC) of the CTBTO:
+# https://www.ctbto.org/specials/vdec/
+
+# Before running this script, set 'inventory' and 'data' below to the StationXML file and to
+# the root directory of the waveforms (SDS structure).
+
+# To process the full day with 30 second time windows with 50% overlap:
 
 script=../../python/array_process.py
 array_name='IM.I48TN'
 inventory='../IM.I48TN.xml'
-deconvolution='' # or 'response'
+deconvolution='gain' # or 'response', or 'none' if the data are in Pa already
 skip_elements=''
 
 starttime='2011-01-17T00:00:00'
@@ -43,9 +52,9 @@ ${script} \
     -dr ${data} -fs ${srate} -el ${skip_elements} \
     -decon ${deconvolution} -v
 
-# You can further enhance detectability of signal 2 by applying a frequency filter and/or by
-# 'beaming' in the direction of the signal of interest (this corresponds to a wavenumber filter).
-# For example, it is possible to limit the back azimuth angles to 45-135 degrees:
+# You can further enhance detectability of one of the signals by applying a frequency filter and/or
+# by 'beaming' in its direction (this corresponds to a wavenumber filter). For example, for signals
+# from the east, it is possible to limit the back azimuth angles to 45-135 degrees:
 
 # azimuth_range='45./135./1.0'
 
@@ -66,17 +75,16 @@ ${script} \
 # estimate the back azimuth and trace (apparent) velocity in a
 # least-squares sense. This method works better with larger time windows
 
-# tbinsize='30'
-# overlap='95'
-# bandpass='0.1/5.0'
+tbinsize='30'
+overlap='95'
 
-# ${script} \
-#     -n ${array_name} -m tdoa \
-#     -st ${starttime} -et ${endtime} \
-#     -bs ${tbinsize} -ov ${overlap} \
-#     -fr ${bandpass} -inv ${inventory} \
-#     -dr ${data} -fs ${srate} -el ${skip_elements} \
-#     -decon ${deconvolution}
+${script} \
+    -n ${array_name} -m tdoa \
+    -st ${starttime} -et ${endtime} \
+    -bs ${tbinsize} -ov ${overlap} \
+    -fr ${bandpass} -inv ${inventory} \
+    -dr ${data} -fs ${srate} -el ${skip_elements} \
+    -decon ${deconvolution}
 
 # -------------------------------------------------------------------------------------------------
 
