@@ -495,12 +495,15 @@
   subroutine pad_timeseries(counts,n_samples,n_instr,pad,x,cum_sq)
     ! Compact, zero-padded copy of the data, plus the running energy per sensor.
     ! Energy of samples a..b is cum_sq(b,c) - cum_sq(a-1,c)
+    ! Arrays that are already allocated are used again, with the same sizes
     integer n_samples, n_instr, pad, c, i
     double precision, allocatable, dimension(:,:) :: counts, cum_sq
     real(bk), allocatable, dimension(:,:) :: x
 
-    allocate(x(1-pad:n_samples+pad,n_instr))
-    allocate(cum_sq(-pad:n_samples+pad,n_instr))
+    if (.not. allocated(x)) then
+      allocate(x(1-pad:n_samples+pad,n_instr))
+      allocate(cum_sq(-pad:n_samples+pad,n_instr))
+    endif
     !$omp parallel do private(i)
     do c=1,n_instr
       x(:,c) = 0.
@@ -788,9 +791,9 @@
   end subroutine
 
 
-  subroutine get_cc_traces(counts_bin,binsize,fbinsize,zpd,srate,n_instr,cc_traces)
-   integer i, j, n_instr, n_pairs, binsize, fbinsize, zpd, lag_max
-   double precision c_max, srate, energy(n_instr)
+  subroutine get_cc_traces(counts_bin,binsize,fbinsize,n_instr,cc_traces)
+   integer i, j, n_instr, n_pairs, binsize, fbinsize, lag_max
+   double precision c_max, energy(n_instr)
    double precision, allocatable, dimension (:,:) :: counts_bin, cc_traces
    double complex, allocatable, dimension (:,:)   :: spectra
    type(CrossCorrelator) :: cc
@@ -808,7 +811,7 @@
     do j = i+1,n_instr
      n_pairs = n_pairs + 1
      call xcorr_spectra(cc,spectra(:,i),spectra(:,j),energy(i),energy(j), &
-  &                     cc_traces(zpd+1:zpd+fbinsize,n_pairs),lag_max,c_max)
+  &                     cc_traces(1:fbinsize,n_pairs),lag_max,c_max)
     end do 
    end do
 
