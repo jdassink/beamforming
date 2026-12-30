@@ -684,6 +684,99 @@
   end subroutine
 
 
+  subroutine steering_vectors(n,px,py,n_instr,r,omega,wr,wi)
+    ! Real and imaginary part of exp(-i*omega*dt), for n beams and all sensors
+    integer, intent(in) :: n, n_instr
+    double precision, intent(in)  :: px(n), py(n), omega
+    double precision, allocatable, dimension(:,:), intent(in) :: r
+    double precision, intent(out) :: wr(n,n_instr), wi(n,n_instr)
+    integer c, k
+
+    do c=1,n_instr
+      do k=1,n
+        wr(k,c) =  cos(omega*(px(k)*r(c,1) + py(k)*r(c,2)))
+        wi(k,c) = -sin(omega*(px(k)*r(c,1) + py(k)*r(c,2)))
+      end do
+    end do
+  end subroutine
+
+
+  subroutine steered_power(n,n_instr,wr,wi,spectrum,power)
+    ! Power of the sum of the aligned sensors at one frequency, for n beams
+    integer, intent(in) :: n, n_instr
+    double precision, intent(in)  :: wr(n,n_instr), wi(n,n_instr)
+    double complex, intent(in)    :: spectrum(n_instr)
+    double precision, intent(out) :: power(n)
+    double precision er(n), ei(n), a, b
+    integer c, k
+
+    er = 0.
+    ei = 0.
+    do c=1,n_instr
+      a = dble(spectrum(c))
+      b = dimag(spectrum(c))
+      do k=1,n
+        er(k) = er(k) + a*wr(k,c) - b*wi(k,c)
+        ei(k) = ei(k) + a*wi(k,c) + b*wr(k,c)
+      end do
+    end do
+    do k=1,n
+      power(k) = er(k)**2 + ei(k)**2
+    end do
+  end subroutine
+
+
+  integer function centre_beam(s_grid)
+    ! Beam in the middle of the slowness grid; the origin if a square grid is
+    ! symmetric with an odd number of points
+    type(Slowness), intent(in) :: s_grid
+    integer k
+
+    centre_beam = 1
+    do k=1,s_grid%n_beams
+      if (s_grid%bi(k) == s_grid%n_b/2 + 1 .and. s_grid%ci(k) == s_grid%n_c/2 + 1) centre_beam = k
+    end do
+  end function
+
+
+  subroutine array_response(n_instr,r,s_grid,k_ref,f_1,df,n_freq,response)
+    ! Theoretical response of the array to a plane wave with the slowness of beam
+    ! k_ref: the power of all beams, relative to that of beam k_ref
+    !
+    !   | 1/N sum_c exp(-i*omega*(p - p_ref).r_c) |**2
+    !
+    ! averaged over n_freq frequencies, from f_1 in steps of df [Hz]. All
+    ! frequencies have the same weight, as for a signal with a flat spectrum.
+    integer, parameter :: beam_block = 128
+    integer, intent(in) :: n_instr, k_ref, n_freq
+    double precision, allocatable, dimension(:,:), intent(in) :: r
+    type(Slowness), intent(in) :: s_grid
+    double precision, intent(in)  :: f_1, df
+    double precision, intent(out) :: response(:)
+    double precision wr(beam_block*n_instr), wi(beam_block*n_instr), p(beam_block)
+    double complex wave(n_instr)
+    integer i, f, k_1, k_2, n
+
+    wave = (1.d0, 0.d0)                       ! aligned for slowness p - p_ref = 0
+
+    !$omp parallel do schedule(dynamic) private(f,k_1,k_2,n,wr,wi,p)
+    do i=1,(s_grid%n_beams + beam_block - 1)/beam_block
+      k_1 = (i-1)*beam_block + 1
+      k_2 = min(i*beam_block, s_grid%n_beams)
+      n   = k_2 - k_1 + 1
+      response(k_1:k_2) = 0.
+      do f=1,n_freq
+        call steering_vectors(n,s_grid%px(k_1:k_2)-s_grid%px(k_ref),s_grid%py(k_1:k_2)-s_grid%py(k_ref), &
+  &                           n_instr,r,2*pi*(f_1 + (f-1)*df),wr,wi)
+        call steered_power(n,n_instr,wr,wi,wave,p)
+        response(k_1:k_2) = response(k_1:k_2) + p(1:n)
+      end do
+      response(k_1:k_2) = response(k_1:k_2)/dble(n_instr)**2/n_freq
+    end do
+    !$omp end parallel do
+  end subroutine
+
+
   subroutine compute_f_ratio(start_sample,binsize,n_instr,srate,counts,r,px,py,f_ratio)
     integer start_sample, binsize, c, ss_c, es_c, n_instr
     double precision f_dof, term_1, term_2, term_3, term_4, f_ratio, srate, px, py

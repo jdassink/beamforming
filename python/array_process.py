@@ -47,7 +47,10 @@ DESCRIPTIONS = {
 }
 
 # Output file of each program, if it is not <method>.dat
-OUTPUT_FILES = {'timefisherCDF': 'timefisher.nc'}
+OUTPUT_FILES = {'freqfisher': 'freqfisher.nc', 'timefisherCDF': 'timefisher.nc'}
+
+# Programs with NetCDF output, that only read SAC files
+NETCDF_METHODS = list(OUTPUT_FILES)
 
 # Programs that can write the best beam
 BESTBEAM_METHODS = ['ccts', 'tdoa', 'timefisher', 'timefisherCDF']
@@ -130,6 +133,7 @@ def build_command(proc, program, stationtable, data_files):
         sponge_options.append(f'--sponge={proc.sponge}')
     if proc.sponge_n:
         sponge_options.append(f'--sponge-n={proc.sponge_n}')
+    pxpy_options = ['--pxpy'] if proc.pxpy else []
 
     options = []
     if proc.method == 'ccts':
@@ -138,7 +142,10 @@ def build_command(proc, program, stationtable, data_files):
         options = beam_options + sponge_options
 
     elif proc.method == 'freqfisher':
-        args = [*window, *bands, *grid]
+        args = [*window, *bands, *grid, proc.grid_return]
+        options = pxpy_options + sponge_options
+        if proc.octave:
+            options.append(f'--octave={proc.octave}')
 
     elif proc.method == 'tdoa':
         args = [*window, proc.tdoa_interpolation]
@@ -153,12 +160,11 @@ def build_command(proc, program, stationtable, data_files):
 
     elif proc.method == 'timefisherCDF':
         args = [*window, *grid, proc.grid_return]
-        options = beam_options + sponge_options
-        if proc.pxpy:
-            options.append('--pxpy')
+        # The band of the filter is needed for the theoretical array response
+        band_options = [f'--band={proc.freq[0]:g}/{proc.freq[1]:g}']
+        options = beam_options + band_options + pxpy_options + sponge_options
 
-    # timefisherCDF only reads SAC files
-    if proc.method != 'timefisherCDF':
+    if proc.method not in NETCDF_METHODS:
         args.append('sac')
 
     cmd = [program, stationtable, *args, *data_files, *options]
@@ -438,7 +444,7 @@ def process_cli(argv):
         )
     parser.add_argument('-gt', '--grid_type',
         nargs='?', type=str, choices=['tele','local','square'],
-        help='square (timefisher, timefisherCDF and ccts): give px_min/px_max/dpx with '
+        help='square: give px_min/px_max/dpx with '
              '-th= and py_min/py_max/dpy with -ct=, in s/m'
         )
     parser.add_argument('-gr', '--grid_return',
@@ -475,13 +481,17 @@ def process_cli(argv):
 
     parser.add_argument('--sponge', type=float, metavar='X',
                         help='Add beams around the slowness grid, up to X times '
-                             'its largest slowness (timefisher, timefisherCDF and ccts)')
+                             'its largest slowness (all but tdoa and tfreqfisher)')
     parser.add_argument('--sponge-n', type=int, metavar='N',
                         help='Number of sponge beams along px and py')
 
     parser.add_argument('--pxpy', action='store_true',
                         help='Also write the Fisher ratio on a regular (px,py) grid '
-                             '(timefisherCDF only)')
+                             '(timefisherCDF and freqfisher)')
+
+    parser.add_argument('--octave', type=int, metavar='N',
+                        help='Use 1/N octave bands, instead of bands that are fstep x fav '
+                             'wide (freqfisher only)')
 
     parser.add_argument('--robust', action='store_true',
                         help='Leave out sensor pairs with a time lag that does not '
@@ -512,7 +522,7 @@ def check_arguments(parser, args):
                 parser.error(f'{args.method} needs {option} min/max/step')
         if args.grid_type is None:
             parser.error(f'{args.method} needs -gt')
-        if args.grid_return is None and args.method != 'freqfisher':
+        if args.grid_return is None:
             parser.error(f'{args.method} needs -gr')
 
     if args.method == 'tfreqfisher' and args.timedomain_detector_method is None:

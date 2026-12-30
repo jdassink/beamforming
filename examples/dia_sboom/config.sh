@@ -16,9 +16,10 @@ srate='40'
 binsize='12'
 overlap='95'
 
-# Filter, and frequency bands of freqfisher and tfreqfisher (fmin/fmax/fstep/averaging)
-bandpass='0.1/5.0'
-spectral_band='0.05/10.0/0.005/10'
+# Filter, and frequency bands of freqfisher and tfreqfisher (fmin/fmax/fstep/averaging).
+# The bands are fstep x averaging wide, which should be several times 1/binsize.
+bandpass='0.5/4.0'
+spectral_band='0.05/10.0/0.02/5'
 
 # Slowness grid
 azimuth_range='0./359./0.5'
@@ -29,19 +30,26 @@ grid_return='max'
 # Exceptions
 # - timefisherCDF: write all beams, also on a regular (px,py) grid
 timefisherCDF_grid_return='all'
+timefisherCDF_grid_type='square'
+timefisherCDF_azimuth_range='-0.005/0.005/0.00005'
+timefisherCDF_appvel_range='-0.005/0.005/0.00005'
 timefisherCDF_options='--pxpy'
 
 # - tdoa: leave out sensor pairs that do not fit a plane wave
 tdoa_options='--robust'
 
-# - ccts and freqfisher: fewer windows and beams, to limit the run time
+# - ccts and freqfisher: fewer windows and beams, to limit the run time and file size
 ccts_overlap='50'
 ccts_azimuth_range='0./358./2.0'
 ccts_appvel_range='300.0/450.0/5.0'
 
 freqfisher_binsize='30'
-freqfisher_overlap='50'
-freqfisher_azimuth_range='0./355./5.0'
-freqfisher_appvel_range='300.0/450.0/10.0'
+freqfisher_overlap='90'
+freqfisher_grid_type='tele'
+freqfisher_azimuth_range='0/359/1'
+freqfisher_appvel_range='200/600/5.'
+freqfisher_grid_return='all'
+freqfisher_options='--pxpy'
+freqfisher_options='--octave=8'
 
 tfreqfisher_binsize='30'

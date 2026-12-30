@@ -37,6 +37,10 @@ Frequency-Domain Fisher detector (Smart and Flinn, 1971). A detailed decription 
 
 This algorithm estimates the aforementioned parameters in discrete frequency bands. The user can specify the frequency band and averaging over frequency bands. Note that this algorithm works on raw unfiltered data as well as the estimation occurs in the frequency domain.
 
+The frequency bands are ``f_step`` x ``f_averaging`` wide. Averaging smooths the Fisher ratio if this is several times the frequency resolution of a time window, 1/binsize: for example 0.2 Hz for windows of 30 s. Wider bands are better for broadband signals, narrower bands for signals with a single frequency. The option ``--octave=3`` uses 1/3 octave bands instead, which are wider at higher frequencies.
+
+The output is a NetCDF file (CF conventions) with the best beam and the Fisher ratio as function of time and frequency. ``freqfisher`` and ``timefisherCDF`` need the netCDF-Fortran library.
+
 **tdoa**
 
 Time-difference of arrival (e.g., Szuberla and Olson, 2004), estimates back azimuth and apparent velocity from time-delays that are estimated from cross-correlation functions of sensor pairs, including 95% uncertainty bounds.

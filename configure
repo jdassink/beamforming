@@ -54,7 +54,7 @@ Build type:
 Libraries:
   --with-fftw=DIR      FFTW3 installed under DIR (adds DIR/include, DIR/lib)
   --with-netcdf=WHAT   yes | no | auto | DIR   (default: auto)
-                       netCDF-Fortran is only needed for timefisherCDF; with
+                       netCDF-Fortran is only needed for timefisherCDF and freqfisher; with
                        auto it is built only if a test program compiles.
                        nf-config is used when it is on PATH.
   --include=DIR        extra include/module directory (repeatable)
@@ -234,7 +234,7 @@ EOF
     then res yes; else res no; die "cannot link against FFTW3; install fftw3-devel or use --with-fftw=DIR"; fi
 fi
 
-# netCDF-Fortran (only for timefisherCDF)
+# netCDF-Fortran (only for timefisherCDF and freqfisher)
 if [ "$NETCDF" != no ]; then
     case $NETCDF in
         yes|auto) ;;
@@ -265,7 +265,7 @@ EOF
         else
             res no
             [ "$NETCDF" = auto ] || die "netCDF-Fortran not usable with $FC (a netcdf.mod built by another compiler will not work); see config.log"
-            echo "configure: warning: timefisherCDF will not be built (no netCDF-Fortran for $FC)" | tee -a config.log
+            echo "configure: warning: timefisherCDF and freqfisher will not be built (no netCDF-Fortran for $FC)" | tee -a config.log
             NETCDF=no; NC_INC=""; NCLIB=""
         fi
     fi
@@ -275,7 +275,9 @@ fi
 has_src() { [ -f "$1.f90" ] || [ -f "$1.F90" ]; }
 PROGRAMS=""
 for p in tfreqfisher freqfisher timefisher timefisherCDF tdoa tdoa_test ccts; do
-    if [ "$p" = timefisherCDF ] && [ "$NETCDF" = no ]; then continue; fi
+    case $p in
+        timefisherCDF|freqfisher) [ "$NETCDF" = no ] && continue ;;
+    esac
     if has_src "$p"; then
         PROGRAMS="$PROGRAMS $p"
     else
