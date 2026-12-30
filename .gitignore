@@ -9,6 +9,8 @@
 **/*.dat
 **/*.nc
 **/*I48*
+examples/*/results/
+examples/biduct/data
 
 .env
 .vscode

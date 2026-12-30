@@ -1,0 +1,43 @@
+# Sonic boom at array DIA, see README.md
+# A setting for one method only gets the name of the method in front, e.g. tdoa_binsize
+
+array_name='NL.DIA'
+inventory='../NL.DIA.xml'
+data='data'                 # root directory, SDS structure
+
+starttime='2007-247T20:00:00'
+endtime='2007-247T20:10:00'
+
+deconvolution='none'
+skip_elements=''
+srate='40'
+
+# Time windows [s] and [%]
+binsize='12'
+overlap='95'
+
+# Filter, and frequency bands of freqfisher and tfreqfisher (fmin/fmax/fstep/averaging)
+bandpass='0.1/5.0'
+spectral_band='0.05/10.0/0.005/10'
+
+# Slowness grid
+azimuth_range='0./359./0.5'
+appvel_range='300.0/450.0/2.5'
+grid_type='tele'
+grid_return='max'
+
+# Exceptions
+# - tdoa works better with larger time windows
+tdoa_binsize='30'
+
+# - ccts and freqfisher: fewer windows and beams, to limit the run time
+ccts_overlap='50'
+ccts_azimuth_range='0./358./2.0'
+ccts_appvel_range='300.0/450.0/5.0'
+
+freqfisher_binsize='30'
+freqfisher_overlap='50'
+freqfisher_azimuth_range='0./355./5.0'
+freqfisher_appvel_range='300.0/450.0/10.0'
+
+tfreqfisher_binsize='30'

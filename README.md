@@ -14,7 +14,7 @@ The algorithms work on detrended and band-pass filtered waveforms. The data is t
 
 --
 
-I have included a few example cases to get familiar with the algorithms. Both synthetic and real data cases are included. The datasets are described in their respective folders. If you do have questions, feel free to ask.
+I have included a few example cases to get familiar with the algorithms. Both synthetic and real data cases are included. The datasets are described in their respective folders, and [`examples/README.md`](examples/README.md) explains how to run them. If you do have questions, feel free to ask.
 
 Have fun beamforming!
 Jelle

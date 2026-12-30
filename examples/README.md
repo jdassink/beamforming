@@ -1,0 +1,40 @@
+# Examples
+
+| Dataset | Description |
+|---|---|
+| [`synthetic_pulse`](synthetic_pulse) | Pulse from the east, in incoherent noise |
+| [`synthetic_coherent_noise`](synthetic_coherent_noise) | The same pulse, in coherent noise from another direction |
+| [`dia_sboom`](dia_sboom) | Sonic boom at array DIA, the Netherlands |
+| [`biduct`](biduct) | Microbaroms at IMS station I48TN, Tunisia (data not included) |
+
+Compile the programs first (`./configure` and `make`). The scripts use `python/array_process.py`,
+which needs Python 3.9 or later with ObsPy, pandas and lxml. Then:
+
+```
+./run_example.sh dia_sboom                    # all algorithms
+./run_example.sh dia_sboom timefisher tdoa    # some of them
+./run_example.sh -n dia_sboom                 # only print the commands
+```
+
+The output is written to `<dataset>/results/<method>/`, including the log. The previous output of
+that method is removed first.
+
+## Settings
+
+The settings of a dataset are in its `config.sh`. A general setting is used by all algorithms. To
+use another value for one of them, put its name in front:
+
+```bash
+binsize='12'
+tdoa_binsize='30'
+```
+
+Other options of `array_process.py` can be given with `options`, for all algorithms or for one:
+
+```bash
+ccts_options='--sponge 1.5 --no-bestbeam'
+```
+
+## Add a dataset
+
+Make a folder with a `config.sh`. The paths in it are relative to that folder.
