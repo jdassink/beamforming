@@ -13,6 +13,7 @@ NCLIB    = @NCLIB@
 
 F90SAC   = f90sac.o f90sac_csubs.o
 OBJECTS  = string_utility.o sa_io.o sa_math.o sa_fourier.o sa_array.o
+CDF      = sa_netcdf.o
 
 PROGRAMS = @PROGRAMS@
 ALL_PROGRAMS = tfreqfisher freqfisher timefisher timefisherCDF tdoa tdoa_test \
@@ -47,11 +48,11 @@ tdoa: $(F90SAC) $(OBJECTS) tdoa.o
 timefisher: $(F90SAC) $(OBJECTS) timefisher.o
 	$(FC) $(F90SAC) $(OBJECTS) timefisher.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)
 
-timefisherCDF: $(F90SAC) $(OBJECTS) timefisherCDF.o
-	$(FC) $(F90SAC) $(OBJECTS) timefisherCDF.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB) $(NCLIB)
+timefisherCDF: $(F90SAC) $(OBJECTS) $(CDF) timefisherCDF.o
+	$(FC) $(F90SAC) $(OBJECTS) $(CDF) timefisherCDF.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB) $(NCLIB)
 
-freqfisher: $(F90SAC) $(OBJECTS) freqfisher.o
-	$(FC) $(F90SAC) $(OBJECTS) freqfisher.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)
+freqfisher: $(F90SAC) $(OBJECTS) $(CDF) freqfisher.o
+	$(FC) $(F90SAC) $(OBJECTS) $(CDF) freqfisher.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB) $(NCLIB)
 
 tfreqfisher: $(F90SAC) $(OBJECTS) tfreqfisher.o
 	$(FC) $(F90SAC) $(OBJECTS) tfreqfisher.o $(FFLAGS) -o $@ $(LDFLAGS) $(FFTLIB)

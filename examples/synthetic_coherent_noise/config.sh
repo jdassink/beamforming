@@ -16,9 +16,10 @@ srate='40'
 binsize='20'
 overlap='90'
 
-# Filter, and frequency bands of freqfisher and tfreqfisher (fmin/fmax/fstep/averaging)
+# Filter, and frequency bands of freqfisher and tfreqfisher (fmin/fmax/fstep/averaging).
+# The bands are fstep x averaging wide, which should be several times 1/binsize.
 bandpass='0.1/5.0'
-spectral_band='0.05/10.0/0.005/10'
+spectral_band='0.05/10.0/0.02/10'
 
 # Slowness grid
 azimuth_range='0./359./1.0'
@@ -34,7 +35,7 @@ timefisherCDF_options='--pxpy'
 # - tdoa: leave out sensor pairs that do not fit a plane wave
 tdoa_options='--robust'
 
-# - ccts and freqfisher: fewer windows and beams, to limit the run time
+# - ccts and freqfisher: fewer windows and beams, to limit the run time and file size
 ccts_overlap='50'
 ccts_azimuth_range='0./358./2.0'
 

@@ -33,6 +33,7 @@ Other options of `array_process.py` can be given with `options`, for all algorit
 
 ```bash
 ccts_options='--sponge 1.5 --no-bestbeam'
+freqfisher_options='--octave 3 --pxpy'
 ```
 
 ## Add a dataset
