@@ -1,0 +1,38 @@
+# Bidirectional duct at IMS station I48TN, see README.md
+# A setting for one method only gets the name of the method in front, e.g. tdoa_binsize
+
+array_name='IM.I48TN'
+inventory='../IM.I48TN.xml'
+data='data'                 # root directory, SDS structure
+
+starttime='2011-01-17T00:00:00'
+endtime='2011-01-18T00:00:00'
+
+deconvolution='gain'         # 'none' if your data are in Pa already
+skip_elements=''
+srate='20'
+
+# Time windows [s] and [%]
+binsize='30'
+overlap='50'
+
+# Filter, and frequency bands of freqfisher and tfreqfisher (fmin/fmax/fstep/averaging)
+bandpass='0.1/1.0'
+spectral_band='0.05/9.0/0.005/10'
+
+# Slowness grid
+azimuth_range='0./359./0.5'
+appvel_range='300.0/450.0/2.5'
+grid_type='tele'
+grid_return='max'
+
+# Exceptions
+# - tdoa is fast, so more overlap is possible
+tdoa_overlap='95'
+
+# - ccts and freqfisher: fewer beams, to limit the run time
+ccts_azimuth_range='0./358./2.0'
+ccts_appvel_range='300.0/450.0/5.0'
+
+freqfisher_azimuth_range='0./355./5.0'
+freqfisher_appvel_range='300.0/450.0/10.0'
