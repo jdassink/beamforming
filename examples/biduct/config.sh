@@ -1,5 +1,5 @@
 # Bidirectional duct at IMS station I48TN, see README.md
-# A setting for one method only gets the name of the method in front, e.g. tdoa_binsize
+# A setting for one method only gets the name of the method in front, e.g. ccts_overlap
 
 array_name='IM.I48TN'
 inventory='../IM.I48TN.xml'
@@ -27,7 +27,13 @@ grid_type='tele'
 grid_return='max'
 
 # Exceptions
-# - tdoa is fast, so more overlap is possible
+# - timefisherCDF: write all beams, also on a regular (px,py) grid
+timefisherCDF_grid_return='all'
+timefisherCDF_options='--pxpy'
+
+# - tdoa: leave out sensor pairs that do not fit a plane wave. It is fast, so more
+#   overlap is possible
+tdoa_options='--robust'
 tdoa_overlap='95'
 
 # - ccts and freqfisher: fewer beams, to limit the run time

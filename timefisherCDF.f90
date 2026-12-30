@@ -21,14 +21,14 @@
     end if
   end subroutine check
 
-  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,t0_epoch,s_grid,r,file_format,timeseries,write_beam,write_pxpy, &
+  subroutine get_cmd_parameters(n_instr,tbinsize,overlap,s_grid,r,timeseries,write_beam,write_pxpy, &
   &                            sponge_factor,sponge_n)
-    integer i, n_instr, overlap, iargc, n_args, t0_epoch, sponge_n
+    integer i, n_instr, overlap, iargc, n_args, sponge_n
     logical write_beam, write_pxpy
     double precision sponge_factor
     double precision tbinsize
     character(40), allocatable, dimension (:) :: timeseries
-    character(40) coordinates, file_format, dummy
+    character(40) coordinates, dummy
     double precision, allocatable, dimension(:,:) :: r
 
     type(Slowness) :: s_grid
@@ -46,7 +46,7 @@
     write_pxpy = .false.
     sponge_factor = 0.
     sponge_n      = sponge_n_default
-    do while (n_args > 13)
+    do while (n_args > 11)
       call getarg(n_args, dummy)
       if (dummy == '--no-bestbeam') then
         write_beam = .false.
@@ -58,7 +58,7 @@
       n_args = n_args - 1
     end do
 
-    if (n_args .ne. 13 + n_instr) then
+    if (n_args .ne. 11 + n_instr) then
       deallocate(r)
       deallocate(timeseries)
       call printUsage()
@@ -68,31 +68,26 @@
     call getarg(3, dummy)
     read(dummy,*) overlap
     call getarg(4, dummy)
-    read(dummy,*) t0_epoch
-    call getarg(5, dummy)
     read(dummy,*) s_grid%bearing_min
-    call getarg(6, dummy)
+    call getarg(5, dummy)
     read(dummy,*) s_grid%bearing_max
-    call getarg(7, dummy)
+    call getarg(6, dummy)
     read(dummy,*) s_grid%dth
-    call getarg(8, dummy)
+    call getarg(7, dummy)
     read(dummy,*) s_grid%trcvel_min
-    call getarg(9, dummy)
+    call getarg(8, dummy)
     read(dummy,*) s_grid%trcvel_max
-    call getarg(10, dummy)
+    call getarg(9, dummy)
     read(dummy,*) s_grid%dc
-    call getarg(11, dummy)
+    call getarg(10, dummy)
     dummy = StrLowCase(dummy)
     read(dummy,*) s_grid%tele_local
-    call getarg(12, dummy)
+    call getarg(11, dummy)
     dummy = StrLowCase(dummy)
     read(dummy,*) s_grid%max_all
-    call getarg(13, dummy)
-    dummy = StrLowCase(dummy)
-    read(dummy,*) file_format
     i = 1
     do while ( i < n_instr+1 )
-      call getarg(i+13, timeseries(i) )
+      call getarg(i+11, timeseries(i) )
       i = i+1
     end do
 
@@ -109,19 +104,19 @@
     write(6,*) ' '
     write(6,*) '________________________________________________________________________'
     write(6,*) ' '
-    write(6,*) 'Time-domain Fisher detector and beamformer for ASCII/SAC formatted data'
+    write(6,*) 'Time-domain Fisher detector and beamformer for SAC formatted data'
     write(6,*) '________________________________________________________________________'
     write(6,*) ''
     write(6,*) 'Usage:'
     write(6,*) '------'
-    write(6,*) 'timefisherCDF <coordinate file> <binsize> <overlap> <t0_epoch>'
+    write(6,*) 'timefisherCDF <coordinate file> <binsize> <overlap>'
     write(6,*) '                  <th_min> <th_max> <dth> <c_min> <c_max> <dc>'
-    write(6,*) '                  <tele|local|square> <max|all> <ascii|sac> <input ASCII/SAC>'
+    write(6,*) '                  <tele|local|square> <max|all> <input SAC>'
     write(6,*) '                  [--no-bestbeam] [--pxpy] [--sponge=<X>] [--sponge-n=<N>]'
     write(6,*) ' '
     write(6,*) ' '
     write(6,*) ' - Order of coordinates must match the order of input files'
-    write(6,*) ' - Sample rate must be provided in the input file'
+    write(6,*) ' - The start time and sample rate are read from the SAC files'
     write(6,*) ' - max  | all   : all also writes the Fisher ratio of all beams'
     write(6,*) ' - tele | local : toggle between far or near-field grid'
     write(6,*) ' - square       : regular grid in horizontal slowness. The grid parameters are then'
@@ -136,11 +131,10 @@
     write(6,*) ' '
     write(6,*) 'Example: '
     write(6,*) '-------- '
-    write(6,*) 'timefisherCDF stations 10.0 50 0 0.0 360.0 2.0 300.0 450.0 5.0 tele max sac DBN*.sac'
+    write(6,*) 'timefisherCDF stations 10.0 50 0.0 360.0 2.0 300.0 450.0 5.0 tele max DBN*.sac'
     write(6,*) ' '
     write(6,*) ' - Time-domain Fisher processing (max. 24 hours of data)'
     write(6,*) ' - Timebins of 10.0 s, with 50% overlap = 5.0 s'
-    write(6,*) ' - Reference time is 0 seconds since 1970-01-01 00:00:00'
     write(6,*) ' - The beamforming resolution is 5 m/s and 2 deg.'
     write(6,*) ' - Trace velocity range: 300-450 m/s; bearing range: 0-360 deg.'
     write(6,*) ' - Binary SAC input is expected, files DBN*.sac'
@@ -159,6 +153,29 @@
     write(6,*) '________________________________________________________________________'
     write(6,*) ' '
     call exit(0)
+  end subroutine
+
+  subroutine get_start_time(header,epoch,offset)
+    ! Start time of the data according to the SAC header: seconds since 1970-01-01
+    ! (UTC), and the time of the first sample relative to that
+    type(WFHeader), intent(in) :: header
+    integer, intent(out) :: epoch
+    double precision, intent(out) :: offset
+    integer y, days
+
+    if (header%nzyear <= 0 .or. header%nzjday <= 0 .or. header%nzhour < 0 .or. &
+  &     header%nzmin < 0 .or. header%nzsec < 0) then
+      write(6,*) ' '
+      write(6,*) 'ERROR: No date and time in the SAC files (NZYEAR, NZJDAY, NZHOUR, NZMIN, NZSEC)'
+      write(6,*) ' - Exiting ...'
+      write(6,*) ' '
+      call exit(1)
+    endif
+
+    y      = header%nzyear - 1
+    days   = 365*(header%nzyear-1970) + (y/4 - y/100 + y/400) - 477 + header%nzjday - 1
+    epoch  = ((days*24 + header%nzhour)*60 + header%nzmin)*60 + header%nzsec
+    offset = header%tzero + max(0,header%nzmsec)/1000.d0
   end subroutine
 
   function epoch_to_string(epoch) result(string)
@@ -244,7 +261,7 @@
 
     integer   k, n_instr, alloc_samples, alloc_instr
     integer   bin, n_bins, binsize, overlap, start_sample, end_sample, t0_epoch
-    double precision px, py, prms, p2p, tbinsize
+    double precision px, py, prms, p2p, tbinsize, offset
 
     type(Slowness) :: s_grid, sponge
     type(Frequency) :: freq
@@ -286,7 +303,7 @@
     allocate(timeseries(alloc_instr))
     allocate(r(alloc_instr,5))
 
-    call get_cmd_parameters(n_instr,tbinsize,overlap,t0_epoch,s_grid,r,file_format,timeseries,write_beam,write_pxpy, &
+    call get_cmd_parameters(n_instr,tbinsize,overlap,s_grid,r,timeseries,write_beam,write_pxpy, &
   &                         sponge_factor,sponge_n)
     call span_grids(s_grid,sponge_factor,sponge_n,sponge)
     if (is_square(s_grid)) write_pxpy = .false.    ! is what the square grid already has
@@ -298,7 +315,9 @@
     write(6,*) ' '
     write(6,*) 'Reading files ...'
     write(6,*) '-----------------'
+    file_format = 'sac'
     call get_timeseries(n_instr,file_format,timeseries,alloc_samples,header,counts)
+    call get_start_time(header,t0_epoch,offset)
 
     write(6,*) ''
     write(6,*) ''
@@ -306,7 +325,7 @@
     write(6,*) '----------------------------------'
     write(6,*) ''
 
-    write(6,'(a32,i12,a4)')  ' Reference epoch      : ', t0_epoch, ' s'
+    write(6,'(a32,a)')       ' Start time           : ', epoch_to_string(t0_epoch)
     write(6,'(a32,f8.2,a4)') ' Time-domain sampling : ', header%srate, ' Hz'
     write(6,'(a32,f8.2,a4)') ' Time bin length      : ', tbinsize, ' s'
     write(6,'(a32,f8.2,a4)') ' Time bin overlap     : ', overlap/100.*tbinsize, ' s'
@@ -489,7 +508,7 @@
       bin           = bin_1 + w - 1
       start_sample  = (bin-1)*hop+1
       end_sample    = start_sample + (binsize-1)
-      time(bin)     = header%tzero + ((start_sample + end_sample-1) / 2.d0 ) / header%srate
+      time(bin)     = offset + ((start_sample + end_sample-1) / 2.d0 ) / header%srate
 
       if (write_pxpy) then
        f_pxpy = NF90_FILL_FLOAT

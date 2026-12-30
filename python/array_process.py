@@ -114,7 +114,7 @@ def find_program(method):
     return program
 
 
-def build_command(proc, program, stationtable, data_files, t0):
+def build_command(proc, program, stationtable, data_files):
     """
     Return the command as a list of arguments
     """
@@ -152,10 +152,16 @@ def build_command(proc, program, stationtable, data_files, t0):
         options = beam_options + sponge_options
 
     elif proc.method == 'timefisherCDF':
-        args = [*window, int(t0.timestamp), *grid, proc.grid_return]
+        args = [*window, *grid, proc.grid_return]
         options = beam_options + sponge_options
+        if proc.pxpy:
+            options.append('--pxpy')
 
-    cmd = [program, stationtable, *args, 'sac', *data_files, *options]
+    # timefisherCDF only reads SAC files
+    if proc.method != 'timefisherCDF':
+        args.append('sac')
+
+    cmd = [program, stationtable, *args, *data_files, *options]
     return [str(item) for item in cmd]
 
 
@@ -185,7 +191,7 @@ def array_processing(st, inv, proc, program, t0):
         bestbeam.unlink(missing_ok=True)
 
     print(f' - {DESCRIPTIONS[proc.method]} analysis...')
-    cmd = build_command(proc, program, stationtable, data_files, t0)
+    cmd = build_command(proc, program, stationtable, data_files)
     if proc.verbose:
         print(' '.join(cmd))
 
@@ -472,6 +478,10 @@ def process_cli(argv):
                              'its largest slowness (timefisher, timefisherCDF and ccts)')
     parser.add_argument('--sponge-n', type=int, metavar='N',
                         help='Number of sponge beams along px and py')
+
+    parser.add_argument('--pxpy', action='store_true',
+                        help='Also write the Fisher ratio on a regular (px,py) grid '
+                             '(timefisherCDF only)')
 
     parser.add_argument('--robust', action='store_true',
                         help='Leave out sensor pairs with a time lag that does not '
