@@ -1,5 +1,5 @@
 # Sonic boom at array DIA, see README.md
-# A setting for one method only gets the name of the method in front, e.g. tdoa_binsize
+# A setting for one method only gets the name of the method in front, e.g. ccts_overlap
 
 array_name='NL.DIA'
 inventory='../NL.DIA.xml'
@@ -27,8 +27,12 @@ grid_type='tele'
 grid_return='max'
 
 # Exceptions
-# - tdoa works better with larger time windows
-tdoa_binsize='30'
+# - timefisherCDF: write all beams, also on a regular (px,py) grid
+timefisherCDF_grid_return='all'
+timefisherCDF_options='--pxpy'
+
+# - tdoa: leave out sensor pairs that do not fit a plane wave
+tdoa_options='--robust'
 
 # - ccts and freqfisher: fewer windows and beams, to limit the run time
 ccts_overlap='50'

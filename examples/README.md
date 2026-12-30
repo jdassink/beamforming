@@ -25,8 +25,8 @@ The settings of a dataset are in its `config.sh`. A general setting is used by a
 use another value for one of them, put its name in front:
 
 ```bash
-binsize='12'
-tdoa_binsize='30'
+overlap='95'
+ccts_overlap='50'
 ```
 
 Other options of `array_process.py` can be given with `options`, for all algorithms or for one:
