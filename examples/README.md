@@ -36,6 +36,16 @@ ccts_options='--sponge 1.5 --no-bestbeam'
 freqfisher_options='--octave 3 --pxpy'
 ```
 
+## Notebooks
+
+`python_interface.ipynb` runs the algorithms on the `dia_sboom` data from Python, without files in
+between. Run `make python` and `pip install -e python` in the main folder first.
+
+`explore_dia_sboom.ipynb` and `explore_biduct.ipynb` show the results interactively: scroll through the detections of `timefisher`,
+or click in a time-frequency plot of `freqfisher` to see the Fisher ratio as a function of slowness. It
+also works with NetCDF files of `timefisherCDF` and `freqfisher`. It needs the packages ipympl and
+ipywidgets.
+
 ## Add a dataset
 
 Make a folder with a `config.sh`. The paths in it are relative to that folder.

@@ -21,6 +21,9 @@ Makefile.tmp
 config.log
 *.o
 *.mod
+*.so
+build_python/
+*.egg-info/
 # executables
 tfreqfisher
 freqfisher

@@ -51,6 +51,33 @@ Cross-correlation Trace Stacking algorithm (e.g., Gibbons, 2015), beamforms pair
 
 --
 
+# Python interface
+
+``timefisher``, ``ccts``, ``tdoa`` and ``freqfisher`` can also be called from Python, for example in a notebook. They work in memory, without SAC files or station tables, and return an xarray Dataset. The netCDF library is not needed for this.
+
+```
+./configure && make python
+pip install -e python
+```
+
+```python
+from beamforming import timefisher, ccts, tdoa, freqfisher
+
+# st: ObsPy Stream, corrected and filtered. inv: ObsPy Inventory
+ds = timefisher(st, inv, window=12, overlap=90, back_azimuth=(0, 359, 1), trace_velocity=(300, 450, 5))
+ds.best_back_azimuth.where(ds.best_is_valid == 1).plot(x='time')
+
+ds = tdoa(st, inv, window=12, overlap=90, robust=True)
+ds = freqfisher(st, inv, window=30, overlap=90, frequency=(0.05, 10), octave=3)
+
+# or with NumPy arrays: data (sensors, samples), and east and north offsets (sensors, 2) in m
+ds = timefisher(data, offsets, sampling_rate=40, window=12)
+```
+
+See ``help(timefisher)`` for all options, and [`examples/python_interface.ipynb`](examples/python_interface.ipynb) for an example. Run ``make python`` again after changes in the Fortran code, and then restart Python.
+
+--
+
 # bibliography
 
 Assink, J. D., G. Averbuch, P. S. M. Smets, and L. G. Evers (2016), On the infrasound detected from the 2013 and 2016 DPRK's underground nuclear tests, Geophys. Res. Lett., 43, 3526–3533, https://doi.org/10.1002/2016GL068497 
