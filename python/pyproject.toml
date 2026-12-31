@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "beamforming"
+version = "0.1.0"
+description = "Python interface to Fortran array beamforming routines"
+requires-python = ">=3.9"
+dependencies = ["numpy", "xarray"]
+
+[project.optional-dependencies]
+obspy = ["obspy"]
+viewer = ["matplotlib>=3.7", "ipywidgets>=8", "ipympl", "netCDF4", "scipy"]
+
+[tool.setuptools]
+packages = ["beamforming"]
+# With this, an editable install adds this folder to the Python path. Otherwise, another
+# folder with the name beamforming can be found instead of the package.
+package-dir = {"" = "."}
+
+[tool.setuptools.package-data]
+beamforming = ["libbeamforming.so"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

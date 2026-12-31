@@ -1,0 +1,198 @@
+diff --git a/examples/README.md b/examples/README.md
+index f12843d..f94e362 100644
+--- a/examples/README.md
++++ b/examples/README.md
+@@ -41,7 +41,7 @@ freqfisher_options='--octave 3 --pxpy'
+ `python_interface.ipynb` runs the algorithms on the `dia_sboom` data from Python, without files in
+ between. Run `make python` and `pip install -e python` in the main folder first.
+ 
+-`explore_results.ipynb` shows the results interactively: scroll through the detections of `timefisher`,
++`explore_dia_sboom.ipynb` and `explore_biduct.ipynb` show the results interactively: scroll through the detections of `timefisher`,
+ or click in a time-frequency plot of `freqfisher` to see the Fisher ratio as a function of slowness. It
+ also works with NetCDF files of `timefisherCDF` and `freqfisher`. It needs the packages ipympl and
+ ipywidgets.
+diff --git a/python/beamforming/_spectra.py b/python/beamforming/_spectra.py
+index 14c3dc8..96a388d 100644
+--- a/python/beamforming/_spectra.py
++++ b/python/beamforming/_spectra.py
+@@ -139,7 +139,7 @@ class SpectraPlot:
+     def __init__(self, figure, ds, band=None, frequency=None, title=None):
+         from matplotlib.collections import LineCollection
+ 
+-        from ._ticks import decade_ticks, minor_ticks
++        from ._ticks import align_ylabels, decade_ticks, minor_ticks
+ 
+         self.axes = figure.subplots(4, 1, sharex=True)
+         power, noise, snr, fisher = self.axes
+@@ -167,6 +167,7 @@ class SpectraPlot:
+         fisher.set(ylabel='Fisher ratio', xlabel='Frequency (Hz)')
+         fisher.set_xlim(frequency or (f[0], f[-1]))
+         minor_ticks(figure)
++        align_ylabels(figure)
+         decade_ticks(noise.yaxis)
+         for ax in (power, noise):
+             ax.legend(loc='lower left')
+diff --git a/python/beamforming/_ticks.py b/python/beamforming/_ticks.py
+index a5b543a..07466bb 100644
+--- a/python/beamforming/_ticks.py
++++ b/python/beamforming/_ticks.py
+@@ -22,6 +22,19 @@ def minor_ticks(figure):
+                 axis.set_minor_locator(AutoMinorLocator())
+ 
+ 
++def align_ylabels(figure):
++    """
++    Put the labels of the y axes of a figure (or a part of it) in line, and those of the colorbars
++    """
++    axes = figure.get_axes()
++    figure.align_ylabels([ax for ax in axes if ax.get_subplotspec() is not None])
++    # Matplotlib does not have a function for colorbars
++    colorbars = [ax for ax in axes if ax.get_subplotspec() is None]
++    groups = getattr(figure, '_align_label_groups', None)
++    if colorbars and groups is not None:
++        groups['y'].join(*colorbars)
++
++
+ def decade_ticks(axis):
+     """
+     A minor tick for each decade, for a logarithmic axis with many of them
+diff --git a/python/beamforming/_viewer.py b/python/beamforming/_viewer.py
+index 7ebe12b..0759f3e 100644
+--- a/python/beamforming/_viewer.py
++++ b/python/beamforming/_viewer.py
+@@ -19,7 +19,7 @@ CMAPS = ('magma_r', 'inferno_r', 'plasma_r', 'viridis_r', 'cividis_r', 'YlOrRd',
+          'magma', 'inferno', 'plasma', 'viridis', 'cividis', 'turbo')
+ 
+ 
+-def explore(results, data=None, coordinates=None, *, fk=None, event=None, time=None, frequency=None,
++def explore(results, data=None, coordinates=None, *, fk=None, beam_spectra=False, event=None, time=None, frequency=None,
+             minimum=3.0, below=True, significance=None, velocity=None, azimuth=None, units=None,
+             cmap=CMAP, interpolation='nearest', size=None, sampling_rate=None, starttime=None):
+     """
+@@ -33,8 +33,8 @@ def explore(results, data=None, coordinates=None, *, fk=None, event=None, time=N
+     time (and frequency), and the theoretical array response to a plane wave from the best
+     beam. Maxima that are in both are side lobes.
+ 
+-    With the data, there are also spectra of the sensors, the best beam and the noise for
+-    the selected time window, as beam_spectra.
++    With beam_spectra=True, it also has the spectra of the sensors, the best beam and the
++    noise for the selected time window, as the function beam_spectra. This needs the data.
+ 
+     With the mouse on the figure, the left and right arrow keys select another time, and
+     up and down another frequency.
+@@ -47,10 +47,12 @@ def explore(results, data=None, coordinates=None, *, fk=None, event=None, time=N
+         Result of timefisher or freqfisher, or a NetCDF file of timefisherCDF or freqfisher.
+         Files are read as needed, so they can be larger than the memory.
+     data, coordinates, sampling_rate, starttime
+-        The data that were used for the results, as for timefisher. Optional.
++        The data that were used for the results, as for timefisher. Only for beam_spectra=True.
+     fk : bool
+         Show the Fisher ratio against slowness. This needs results with all_beams=True, or
+         a file with all beams. The default is True for freqfisher and False for timefisher.
++    beam_spectra : bool
++        Show the spectra for the selected time window. This needs data and coordinates.
+     event : dict or obspy Event
+         Source, for the time since the origin, the celerity (distance / travel time) and the
+         true back azimuth. A dictionary has the time, and either latitude and longitude, or
+@@ -87,9 +89,10 @@ def explore(results, data=None, coordinates=None, *, fk=None, event=None, time=N
+     if not isinstance(results, xr.Dataset):
+         results = xr.open_dataset(results)
+     record = None
+-    if data is not None:
+-        if coordinates is None:
+-            raise ValueError('the coordinates are needed with the data')
++    if beam_spectra:
++        if data is None or coordinates is None:
++            raise ValueError('beam_spectra=True needs the data and the coordinates: '
++                             'explore(results, data, coordinates, beam_spectra=True)')
+         record = get_record(data, coordinates, sampling_rate, starttime)
+     explorer = Explorer(results, time, frequency, record, cmap, size, fk, event, minimum,
+                         velocity, azimuth, units, below, significance, interpolation)
+@@ -270,7 +273,7 @@ class Explorer:
+     def _make_figure(self, size):
+         import matplotlib.pyplot as plt
+ 
+-        from ._ticks import minor_ticks
++        from ._ticks import align_ylabels, minor_ticks
+ 
+         # the first column is room for the toolbar
+         widths = [0.07, 1.35 if self.has_frequency else 1.5]
+@@ -278,6 +281,8 @@ class Explorer:
+             widths.append(1.0)
+         if self.record is not None:
+             widths.append(1.25)
++        if len(widths) == 4 and not self.has_frequency:
++            widths = [0.07, 1.35, 1.25, 1.1]            # a higher figure, with larger slowness plots
+         if size is None:
+             size = (min(16.0, 5.2*sum(widths) + (1.5 if len(widths) == 2 else 0)),
+                     7.2 if self.has_frequency else 8.4)
+@@ -296,6 +301,8 @@ class Explorer:
+             self.spectra_part = parts.pop(0)
+ 
+         minor_ticks(self.figure)
++        for part in self.figure.subfigs:
++            align_ylabels(part)
+         self.figure.canvas.mpl_connect('button_press_event', self._on_click)
+         self.figure.canvas.mpl_connect('key_press_event', self._on_key)
+         if hasattr(self.figure.canvas, 'header_visible'):       # ipympl
+@@ -454,7 +461,10 @@ class Explorer:
+                 ax = self.spectrum_axis if self.spectra_plot is None else self.spectra_plot.axes[3]
+                 self.level_lines += ax.plot(frequency, level, label=label, **options)
+             if self.spectra_plot is None or not self.has_frequency:
+-                self.level_lines.append(ax.legend(handles=self.level_lines[-1:], loc='upper right'))
++                # not over the highest value
++                row = self.maximum if not self.has_frequency else np.nanmax(self.maximum, axis=0)
++                side = 'left' if np.nanargmax(row) > len(row)/2 else 'right'
++                self.level_lines.append(ax.legend(handles=self.level_lines[-1:], loc=f'upper {side}'))
+             else:
+                 plot = self.spectra_plot
+                 ax.legend(handles=[plot.lines['Fisher_ratio'], plot.results, plot.level, self.level_lines[-1]],
+@@ -476,7 +486,7 @@ class Explorer:
+ 
+         from ._ticks import frequency_ticks
+ 
+-        # with the data, the spectra have the same information as the third plot
++        # the beam spectra have the same information as the third plot
+         has_spectrum = self.record is None
+         axes = figure.subplots(3 if has_spectrum else 2, 1,
+                                height_ratios=(1.5, 1.5, 1) if has_spectrum else (1, 1))
+diff --git a/python/tests/test_viewer.py b/python/tests/test_viewer.py
+index 653a73f..4b868d5 100644
+--- a/python/tests/test_viewer.py
++++ b/python/tests/test_viewer.py
+@@ -10,8 +10,8 @@ matplotlib.use('Agg')
+ 
+ from matplotlib.backend_bases import KeyEvent, MouseEvent  # noqa: E402
+ 
+-from beamforming import (beam_spectra, custom_scatter, freqfisher, plot_beam_spectra,  # noqa: E402
+-                         significance_level, timefisher)
++from beamforming import (beam_spectra, custom_scatter, explore, freqfisher,  # noqa: E402
++                         plot_beam_spectra, significance_level, timefisher)
+ from beamforming._input import get_record  # noqa: E402
+ from beamforming._mesh import INTERPOLATIONS, Mesh  # noqa: E402
+ from beamforming._viewer import Explorer  # noqa: E402
+@@ -226,3 +226,24 @@ def test_interpolation_in_viewer(data, grid):
+         assert limits[:2] == [ax.get_xlim() + ax.get_ylim() for ax in explorer.figure.axes[:2]]
+     with pytest.raises(ValueError, match='bilinear'):
+         Explorer(ds, interpolation='smooth')
++
++
++def test_beam_spectra_option(data):
++    ds = timefisher(data, OFFSETS, **OPTIONS)
++    options = dict(sampling_rate=20, starttime='2020-01-01')
++    assert explore(ds, data, OFFSETS, **options).spectra_plot is None
++    explorer = explore(ds, data, OFFSETS, beam_spectra=True, **options)
++    assert len(explorer.spectra_plot.axes) == 4
++    with pytest.raises(ValueError, match='needs the data'):
++        explore(ds, beam_spectra=True)
++
++
++def test_aligned_labels(data):
++    ds = freqfisher(data, OFFSETS, frequency=(0.2, 5), octave=3, all_beams=True, **OPTIONS)
++    figure = Explorer(ds).figure
++    figure.canvas.draw()
++    for part in figure.subfigs[1:]:
++        axes = part.get_axes()
++        for column in ([ax for ax in axes if ax.get_subplotspec() is not None],
++                       [ax for ax in axes if ax.get_subplotspec() is None]):
++            assert np.ptp([ax.yaxis.label.get_window_extent().x0 for ax in column]) < 1
